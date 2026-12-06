@@ -402,13 +402,18 @@ __modules["autofarm"] = function(require)
 -- (tools/yba_probe3.lua: that is the pattern Slowc2960 and other YBA farmers use)
 -- the prompt is held through its own InputHoldBegin and InputHoldEnd, the way a prompt with a custom look takes the
 -- press of its key; pure logic over what it is given, checked by tests/autofarm_test.lua
+local item_kinds = require("./item_kinds")
+
 local autofarm = {}
 
 autofarm.above = 2.5        -- studs above the item the character is put: within the 8 the prompt works at
 autofarm.settle = 0.15      -- seconds after the move before the key goes down: the prompt has to see the character there
 autofarm.extra_hold = 0.1   -- seconds the key is held beyond what the prompt asks
+autofarm.fire_retry = 0.5   -- seconds into waiting before trying firePrompt fallback (if provided)
 autofarm.give_up = 1.5      -- seconds after the key came up for the item to go
+autofarm.move_timeout = 12  -- seconds in moving before giving up on a stuck/unreachable target
 autofarm.skip_for = 10      -- seconds an item that did not go is left alone
+autofarm.prune_interval = 30 -- seconds between stale skipped-map cleanups
 
 local Farm = {}
 Farm.__index = Farm
@@ -417,6 +422,10 @@ Farm.__index = Farm
 --   moveTo(x, y, z)        starts moving the character there (through the glider, in practice)
 --   arrived() -> boolean   true once the character is at the last point moveTo was given
 --   stopMoving()           optional: tells the glider to drop its goal (asked when a run is cancelled)
+--   pin(x, y, z)           optional: keeps the character pinned above the item during arriving/holding/waiting
+--   preparePrompt(prompt)  optional: disables RequiresLineOfSight before holding
+--   firePrompt(prompt)     optional: fireproximityprompt fallback during waiting
+--   isFull(name) -> bool   optional: true when the player's inventory stack for this item is already full
 --   holdBegin(prompt), holdEnd(prompt)
 function autofarm.new(deps)
     return setmetatable({
@@ -424,6 +433,8 @@ function autofarm.new(deps)
         state = "idle",         -- "idle", "moving", "arriving", "holding" or "waiting"
         target = nil,           -- the entry of items.lua being taken
         since = 0,
+        fireTried = false,
+        lastPrune = 0,
         skipped = {},           -- prompt -> when it was given up on
         taken = 0,              -- items that went after the key was held
     }, Farm)
@@ -440,6 +451,17 @@ local function working(entry)
     return prompt.Enabled == true and finite(reach) and reach > 0
 end
 
+local function entryName(entry)
+    if type(entry.name) == "string" and entry.name ~= "" then
+        return entry.name
+    end
+    local prompt = entry.prompt
+    if prompt ~= nil and type(prompt.ObjectText) == "string" and prompt.ObjectText ~= "" then
+        return prompt.ObjectText
+    end
+    return ""
+end
+
 -- lets go of the key if it is held, tells the glider to forget its goal, and forgets the item
 function Farm:stop()
     if self.state == "holding" and self.target ~= nil then
@@ -452,41 +474,150 @@ function Farm:stop()
 
     self.state = "idle"
     self.target = nil
+    self.fireTried = false
+end
+
+-- prunes expired entries from self.skipped so destroyed ProximityPrompts do not leak over long sessions
+function Farm:pruneSkipped(now)
+    if now - self.lastPrune < autofarm.prune_interval then
+        return
+    end
+    self.lastPrune = now
+    for prompt, skippedAt in self.skipped do
+        if now - skippedAt >= autofarm.skip_for then
+            self.skipped[prompt] = nil
+        end
+    end
+end
+
+-- picks the best eligible item (highest priority tier when prioritizeRare, then nearest)
+local function pickBest(self, now, entries, kinds, position, meX, meY, meZ, itemNames, checkStack, prioritizeRare)
+    local best, bestPrio, bestDistance = nil, -1, math.huge
+    local bestX, bestY, bestZ = 0, 0, 0
+    local isFull = checkStack and self.deps.isFull or nil
+
+    for _, entry in entries do
+        if entry.part == nil or not working(entry) then
+            continue
+        end
+
+        local name = entryName(entry)
+        if not item_kinds.matches(entry.kind, name, kinds, itemNames) then
+            continue
+        end
+
+        local skippedAt = self.skipped[entry.prompt]
+        if skippedAt ~= nil and now - skippedAt < autofarm.skip_for then
+            continue
+        end
+
+        if isFull ~= nil and name ~= "" and isFull(name) then
+            continue
+        end
+
+        local x, y, z = position(entry)
+        if x == nil then
+            continue
+        end
+
+        local prio = if prioritizeRare then item_kinds.priorityOf(name, entry.kind) else 0
+        local dx, dy, dz = x - meX, y - meY, z - meZ
+        local distance = dx * dx + dy * dy + dz * dz
+        if prio > bestPrio or (prio == bestPrio and distance < bestDistance) then
+            best, bestPrio, bestDistance = entry, prio, distance
+            bestX, bestY, bestZ = x, y, z
+        end
+    end
+
+    return best, bestPrio, bestX, bestY, bestZ
 end
 
 -- one step, on every frame while the farm is on
 --   entries: of items.lua; kinds: the set of kinds to take (ids of item_kinds); position(entry) -> x, y, z or nil
 --   meX, meY, meZ: where the character of the user is, nil while there is none (nothing is done then)
+--   opts (optional): { itemNames = table?, checkStack = bool?, prioritizeRare = bool? }
 -- gives back the entry being taken, nil for none
-function Farm:update(now, entries, kinds, position, meX, meY, meZ)
+function Farm:update(now, entries, kinds, position, meX, meY, meZ, opts)
     if meX == nil then
         self:stop()
         return nil
     end
 
-    local target = self.target
-    local gone = target ~= nil and (position(target) == nil or not working(target))
+    self:pruneSkipped(now)
 
-    -- a kind the user does not want any more: left where it is, not counted
-    if target ~= nil and not gone and (kinds == nil or kinds[target.kind] ~= true) then
-        self:stop()
-        target = nil
+    local itemNames = opts and opts.itemNames or nil
+    local checkStack = opts ~= nil and opts.checkStack == true
+    local prioritizeRare = opts ~= nil and opts.prioritizeRare == true
+
+    local target = self.target
+    local tx, ty, tz = nil, nil, nil
+    if target ~= nil then
+        tx, ty, tz = position(target)
+    end
+    local gone = target ~= nil and (tx == nil or not working(target))
+
+    -- a kind/item the user does not want any more, or stack just became full: left where it is, not counted
+    if target ~= nil and not gone then
+        local name = entryName(target)
+        local unwanted = not item_kinds.matches(target.kind, name, kinds, itemNames)
+        local full = checkStack and self.deps.isFull ~= nil and name ~= "" and self.deps.isFull(name)
+        if unwanted or full then
+            self:stop()
+            target = nil
+        end
     end
 
     if self.state == "moving" then
         if gone then
             self:stop()
+        elseif now - self.since >= autofarm.move_timeout then
+            -- glider got stuck or target unreachable: skip for a while and move on
+            self.skipped[target.prompt] = now
+            self:stop()
+        elseif prioritizeRare then
+            local curPrio = item_kinds.priorityOf(entryName(target), target.kind)
+            local better, betterPrio, bx, by, bz = pickBest(
+                self, now, entries, kinds, position, meX, meY, meZ, itemNames, checkStack, true
+            )
+            if better ~= nil and better ~= target and betterPrio > curPrio then
+                self:stop()
+                self.target = better
+                self.state = "moving"
+                self.since = now
+                self.deps.moveTo(bx, by + autofarm.above, bz)
+                return better
+            end
+            if self.deps.arrived() then
+                self.state = "arriving"
+                self.since = now
+                self.fireTried = false
+                if self.deps.pin ~= nil and tx ~= nil then
+                    self.deps.pin(tx, ty + autofarm.above, tz)
+                end
+            end
         elseif self.deps.arrived() then
             self.state = "arriving"
             self.since = now
+            self.fireTried = false
+            if self.deps.pin ~= nil and tx ~= nil then
+                self.deps.pin(tx, ty + autofarm.above, tz)
+            end
         end
     elseif self.state == "arriving" then
         if gone then
             self:stop()
-        elseif now - self.since >= autofarm.settle then
-            self.deps.holdBegin(target.prompt)
-            self.state = "holding"
-            self.since = now
+        else
+            if self.deps.pin ~= nil and tx ~= nil then
+                self.deps.pin(tx, ty + autofarm.above, tz)
+            end
+            if now - self.since >= autofarm.settle then
+                if self.deps.preparePrompt ~= nil then
+                    self.deps.preparePrompt(target.prompt)
+                end
+                self.deps.holdBegin(target.prompt)
+                self.state = "holding"
+                self.since = now
+            end
         end
     elseif self.state == "holding" then
         local hold = target.prompt.HoldDuration
@@ -497,21 +628,38 @@ function Farm:update(now, entries, kinds, position, meX, meY, meZ)
         if gone then
             self:stop()
             self.taken += 1
-        elseif now - self.since >= hold + autofarm.extra_hold then
-            self.deps.holdEnd(target.prompt)
-            self.state = "waiting"
-            self.since = now
+        else
+            if self.deps.pin ~= nil and tx ~= nil then
+                self.deps.pin(tx, ty + autofarm.above, tz)
+            end
+            if now - self.since >= hold + autofarm.extra_hold then
+                self.deps.holdEnd(target.prompt)
+                self.state = "waiting"
+                self.since = now
+                self.fireTried = false
+            end
         end
     elseif self.state == "waiting" then
         if gone then
             self.taken += 1
             self.state = "idle"
             self.target = nil
-        elseif now - self.since >= autofarm.give_up then
-            -- did not go: somebody else's, or not to be taken by this; left alone for a while
-            self.skipped[target.prompt] = now
-            self.state = "idle"
-            self.target = nil
+            self.fireTried = false
+        else
+            if self.deps.pin ~= nil and tx ~= nil then
+                self.deps.pin(tx, ty + autofarm.above, tz)
+            end
+            if not self.fireTried and self.deps.firePrompt ~= nil and now - self.since >= autofarm.fire_retry then
+                self.fireTried = true
+                self.deps.firePrompt(target.prompt)
+            end
+            if now - self.since >= autofarm.give_up then
+                -- did not go: somebody else's, or not to be taken by this; left alone for a while
+                self.skipped[target.prompt] = now
+                self.state = "idle"
+                self.target = nil
+                self.fireTried = false
+            end
         end
     end
 
@@ -519,32 +667,9 @@ function Farm:update(now, entries, kinds, position, meX, meY, meZ)
         return self.target
     end
 
-    -- the nearest item of a kind picked, with a prompt that works, not given up on lately
-    local best, bestDistance = nil, math.huge
-    local bestX, bestY, bestZ = 0, 0, 0
-    for _, entry in entries do
-        if entry.part == nil or kinds == nil or kinds[entry.kind] ~= true or not working(entry) then
-            continue
-        end
-
-        local skippedAt = self.skipped[entry.prompt]
-        if skippedAt ~= nil and now - skippedAt < autofarm.skip_for then
-            continue
-        end
-
-        local x, y, z = position(entry)
-        if x == nil then
-            continue
-        end
-
-        local dx, dy, dz = x - meX, y - meY, z - meZ
-        local distance = dx * dx + dy * dy + dz * dz
-        if distance < bestDistance then
-            best, bestDistance = entry, distance
-            bestX, bestY, bestZ = x, y, z
-        end
-    end
-
+    local best, _, bestX, bestY, bestZ = pickBest(
+        self, now, entries, kinds, position, meX, meY, meZ, itemNames, checkStack, prioritizeRare
+    )
     if best == nil then
         return nil
     end
@@ -552,6 +677,7 @@ function Farm:update(now, entries, kinds, position, meX, meY, meZ)
     self.target = best
     self.state = "moving"
     self.since = now
+    self.fireTried = false
     self.deps.moveTo(bestX, bestY + autofarm.above, bestZ)
     return best
 end
@@ -3431,7 +3557,24 @@ local pairs = {
     ["Текущий порядок"] = "Current order",
     ["Сбросить приоритеты"] = "Reset priorities",
     ["Сюжетная линия Part 9"] = "Part 9 Storyline", ["Этапы Part 9"] = "Part 9 Chapters",
-    [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st",
+    ["Конкретные предметы"] = "Specific items",
+    ["Конкретные предметы (пусто = категории)"] = "Specific items (empty = categories)",
+    ["Проверка лимита стака"] = "Check stack limit",
+    ["Приоритет редких предметов"] = "Prioritize rare items",
+    ["Уведомлять о редких и Jesus"] = "Notify rare items & Jesus",
+    ["Ждать перед сменой"] = "Hop delay",
+    ["Сменить сервер сейчас"] = "Hop server now",
+    ["NoClip при полёте"] = "NoClip while flying",
+    ["Предмет крутки"] = "Roll item",
+    ["Целевые стенды"] = "Target stands",
+    ["Стоп на любом Shiny"] = "Stop on any Shiny",
+    ["Стоп на Pity (0 = выкл)"] = "Stop at Pity (0 = off)",
+    ["Auto Storyline (#1–#14)"] = "Auto Storyline (#1–#14)",
+    ["Auto Prestige (до 3)"] = "Auto Prestige (up to 3)",
+    ["Позиция в бою"] = "Combat position",
+    ["Дистанция боя"] = "Combat distance",
+    ["Использовать скиллы"] = "Use skills",
+    [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st", [" с"] = " s",
 }
 local catalog = {}
 for source, english in pairs do
@@ -3621,12 +3764,147 @@ item_kinds.list = {
 }
 
 local byName = {}       -- the lower-case name of an item -> its kind
+local canonicalByLow = {} -- lower-case name -> canonical display name
+local allNamesList = {}   -- ordered list of every catalogued item name
 local byId = {}         -- id -> the entry of the list
 for _, kind in item_kinds.list do
     byId[kind.id] = kind
     for _, name in kind.names do
-        byName[string.lower(name)] = kind.id
+        local low = string.lower(name)
+        byName[low] = kind.id
+        canonicalByLow[low] = name
+        table.insert(allNamesList, name)
     end
+end
+
+-- standard YBA inventory stack limits per item (lower-case name -> max stack in Backpack)
+local capsByLow = {
+    ["rokakaka"] = 25,
+    ["pure rokakaka"] = 10,
+    ["redeemed rokakaka"] = 10,
+    ["mysterious arrow"] = 25,
+    ["lucky arrow"] = 10,
+    ["heavenly arrow"] = 10,
+    ["requiem arrow"] = 5,
+    ["gold coin"] = 45,
+    ["diamond"] = 30,
+    ["stone mask"] = 10,
+    ["lucky stone mask"] = 10,
+    ["rib cage of the saint's corpse"] = 10,
+    ["left arm of the saint's corpse"] = 10,
+    ["heart of the saint's corpse"] = 10,
+    ["pelvis of the saint's corpse"] = 10,
+    ["ancient scroll"] = 10,
+    ["bottle of blood"] = 10,
+    ["caesar's headband"] = 10,
+    ["clackers"] = 10,
+    ["dio's bone"] = 10,
+    ["dio's diary"] = 10,
+    ["mysterious bow"] = 10,
+    ["quinton's glove"] = 10,
+    ["stand virus capsule"] = 10,
+    ["steel ball"] = 10,
+    ["zepellin's headband"] = 10,
+    ["zeppeli's hat"] = 10,
+    ["christmas present"] = 45,
+    ["blue candy"] = 45,
+    ["green candy"] = 45,
+    ["red candy"] = 45,
+    ["yellow candy"] = 45,
+}
+
+-- rarity priority tiers for autofarm preemption (higher = picked first)
+local priorityByLow = {
+    ["lucky arrow"] = 3,
+    ["lucky stone mask"] = 3,
+    ["heavenly arrow"] = 3,
+    ["requiem arrow"] = 3,
+    ["heart of the saint's corpse"] = 3,
+    ["pelvis of the saint's corpse"] = 3,
+    ["pure rokakaka"] = 2,
+    ["redeemed rokakaka"] = 2,
+    ["left arm of the saint's corpse"] = 2,
+    ["rib cage of the saint's corpse"] = 2,
+    ["dio's diary"] = 2,
+    ["dio's bone"] = 2,
+    ["christmas present"] = 2,
+    ["gold coin"] = 0,
+}
+
+local function trimLower(name)
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    return string.lower(string.match(name, "^%s*(.-)%s*$"))
+end
+
+-- canonical catalogue name for an item prompt/model name (or trimmed original if unknown)
+function item_kinds.canonical(name)
+    local low = trimLower(name)
+    if low == nil then
+        return ""
+    end
+    return canonicalByLow[low] or string.match(name, "^%s*(.-)%s*$")
+end
+
+-- ordered list of every catalogued item name (for exact-item filter dropdowns)
+function item_kinds.allNames()
+    return table.clone(allNamesList)
+end
+
+-- YBA inventory stack cap for an item name, nil when no limit is known
+function item_kinds.capOf(name)
+    local low = trimLower(name)
+    if low == nil then
+        return nil
+    end
+    return capsByLow[low]
+end
+
+-- priority tier (0..3) of an item: ultra-rare > rare > normal > coin/unknown
+function item_kinds.priorityOf(name, kind)
+    local low = trimLower(name)
+    if low ~= nil and priorityByLow[low] ~= nil then
+        return priorityByLow[low]
+    end
+    if kind == "coins" or kind == "unknown" then
+        return 0
+    end
+    if kind == "corpse" then
+        return 2
+    end
+    return 1
+end
+
+-- true when an item is rare enough to warrant a spawn notification (tier >= 2)
+function item_kinds.isRare(name, kind)
+    return item_kinds.priorityOf(name, kind) >= 2
+end
+
+-- whether a non-empty exact-item filter table has any item selected
+function item_kinds.hasNameFilter(itemNames)
+    if type(itemNames) ~= "table" then
+        return false
+    end
+    for _, on in itemNames do
+        if on == true then
+            return true
+        end
+    end
+    return false
+end
+
+-- whether an item (with kind + name) passes both the category set and optional exact-name whitelist
+-- when itemNames is nil or empty, falls back purely to the category set (backwards compatible)
+function item_kinds.matches(kind, name, kinds, itemNames)
+    if item_kinds.hasNameFilter(itemNames) then
+        local canon = item_kinds.canonical(name)
+        if canon ~= "" and itemNames[canon] == true then
+            return true
+        end
+        return false
+    end
+    return kinds ~= nil and kinds[kind] == true
 end
 
 -- for a name the catalogue does not have word for word (written otherwise, or an item of the same family added
@@ -3673,11 +3951,20 @@ function item_kinds.color(id)
     return if kind ~= nil then kind.color else nil
 end
 
--- a short text that tells which kinds are on, the same for the same choice: what the matching is remembered by
-function item_kinds.key(kinds)
+-- a short text that tells which kinds (and optional exact names) are on, the same for the same choice
+function item_kinds.key(kinds, itemNames)
     local parts = {}
     for _, kind in item_kinds.list do
         table.insert(parts, if kinds ~= nil and kinds[kind.id] == true then "1" else "0")
+    end
+    if item_kinds.hasNameFilter(itemNames) then
+        table.insert(parts, "|")
+        for _, name in allNamesList do
+            if itemNames[name] == true then
+                table.insert(parts, name)
+                table.insert(parts, ",")
+            end
+        end
     end
 
     return table.concat(parts)
@@ -3812,17 +4099,17 @@ function Items:settle()
     self.dirty = false
 end
 
--- marks the entries the user wants shown, the ones of a kind switched on (kinds is a set of the ids of item_kinds),
+-- marks the entries the user wants shown, the ones of a kind (or exact item filter) switched on,
 -- returns how many there are; worked out again only when the entries or the choice changed
-function Items:match(kinds)
-    local key = item_kinds.key(kinds)
+function Items:match(kinds, itemNames)
+    local key = item_kinds.key(kinds, itemNames)
     if self.matchedVersion == self.version and self.matchedKinds == key then
         return self.shownCount
     end
 
     local count = 0
     for _, entry in self.entries do
-        entry.shown = entry.part ~= nil and kinds ~= nil and kinds[entry.kind] == true
+        entry.shown = entry.part ~= nil and item_kinds.matches(entry.kind, entry.name, kinds, itemNames)
         if entry.shown then
             count += 1
         end
@@ -4172,7 +4459,6 @@ local fullbright = require("./fullbright")
 local town = require("./town")
 local mvs = require("./mvs")
 local hud = require("./hud")
-local autofarm = require("./autofarm")
 local flier = require("./fly")
 local noclip = require("./noclip")
 local chams = require("./chams")
@@ -4192,8 +4478,7 @@ local stand_out_garden = require("./stand_out_garden")
 local stand_out_garden_bridge = require("./stand_out_garden_bridge")
 local stand_out_priority = require("./stand_out_priority")
 local glider = require("./glider")
-local yba_npcs = require("./yba_npcs")
-local yba_waypoints = require("./yba_waypoints")
+local yba_bridge = require("./yba_bridge")
 local autostop = require("./autostop")
 local bhop = require("./bhop")
 local clouds = require("./clouds")
@@ -4357,8 +4642,6 @@ function main.start(env)
     local camera = nil
     local ui = nil
     local frameGuard = nil
-    local farm = nil                -- the auto farm, see autofarm.lua
-    local farmGuard = nil
     local aimGuard = nil
     local fireGuard = nil
     local hopGuard = nil
@@ -4384,6 +4667,7 @@ function main.start(env)
         _soRaid = { runner = nil, wasOn = false },
         _soGarden = { runner = nil, wasOn = false },
         _soPrioOrder = {},
+        _yba = nil,
         _charMove = { savedWs = nil, savedJp = nil, savedUseJp = nil, wasWs = false, wasJp = false, lastChar = nil },
     }
 
@@ -4409,15 +4693,17 @@ function main.start(env)
         itemsOn = on
 
         if on then
-            items:scan()
+            local scope = workspace:FindFirstChild("Item_Spawns") or workspace
+            items:scan(scope)
+            local listen = if scope.DescendantAdded ~= nil then scope else workspace
 
-            table.insert(itemConnections, workspace.DescendantAdded:Connect(function(object)
+            table.insert(itemConnections, listen.DescendantAdded:Connect(function(object)
                 if object.ClassName == "ProximityPrompt" then
                     items:add(object)
                 end
             end))
 
-            table.insert(itemConnections, workspace.DescendantRemoving:Connect(function(object)
+            table.insert(itemConnections, listen.DescendantRemoving:Connect(function(object)
                 if object.ClassName == "ProximityPrompt" then
                     items:remove(object)
                 end
@@ -5116,10 +5402,8 @@ function main.start(env)
         pcall(setSounds, false)
         pcall(setGrenades, false)
         pcall(setClouds, false)
-        if farm ~= nil then
-            pcall(function()
-                farm:stop()
-            end)
+        if handle._yba ~= nil then
+            pcall(handle._yba.unload)
         end
 
         if stealer ~= nil then
@@ -5286,8 +5570,23 @@ function main.start(env)
         end,
         -- for the bhop it also means "look for the movement of the game again", when it was not there the last time
         onFarmEnabled = function()
-            if farmGuard ~= nil then
-                farmGuard.reset()
+            if handle._yba ~= nil then
+                handle._yba.onFarmEnabled()
+            end
+        end,
+        onYbaStandEnabled = function()
+            if handle._yba ~= nil then
+                handle._yba.onStandEnabled()
+            end
+        end,
+        onYbaStoryEnabled = function()
+            if handle._yba ~= nil then
+                handle._yba.onStoryEnabled()
+            end
+        end,
+        onYbaServerHop = function()
+            if handle._yba ~= nil then
+                handle._yba.serverHopNow()
             end
         end,
         onBhopEnabled = function()
@@ -5314,49 +5613,8 @@ function main.start(env)
             walker:goTo(x, y + 3, z)
         end,
         onCallNpc = function(dialogueValue, modelName)
-            local dialogues = workspace:FindFirstChild("Dialogues")
-            if dialogues == nil then
-                ui.notify("Calcite", "Нет папки Workspace.Dialogues (не YBA?)")
-                return
-            end
-
-            local target = nil
-            for _, model in dialogues:GetChildren() do
-                if model:IsA("Model") then
-                    if modelName ~= nil then
-                        if model.Name == modelName then target = model break end
-                    else
-                        local sv = model:FindFirstChild("Dialogue")
-                        if sv and sv:IsA("StringValue") and sv.Value == dialogueValue then
-                            target = model
-                            break
-                        end
-                    end
-                end
-            end
-
-            if target == nil then
-                ui.notify("Calcite", "NPC '" .. tostring(modelName or dialogueValue) .. "' сейчас не в мире (может ещё не заспавнился)")
-                return
-            end
-
-            local prompt = nil
-            for _, d in target:GetDescendants() do
-                if d:IsA("ProximityPrompt") then prompt = d break end
-            end
-            if prompt == nil then
-                ui.notify("Calcite", "У NPC '" .. target.Name .. "' нет ProximityPrompt")
-                return
-            end
-
-            if type(env.fireproximityprompt) ~= "function" then
-                ui.notify("Calcite", "executor не предоставляет fireproximityprompt — нужен другой")
-                return
-            end
-
-            local ok, err = pcall(env.fireproximityprompt, prompt)
-            if not ok then
-                ui.notify("Calcite", "fireproximityprompt упал: " .. tostring(err))
+            if handle._yba ~= nil then
+                handle._yba.callNpc(dialogueValue, modelName)
             end
         end,
         onStandOutHowler = function()
@@ -6121,7 +6379,12 @@ function main.start(env)
             local character = localPlayer.Character
             local root = character and character:FindFirstChild("HumanoidRootPart")
             if root ~= nil then
-                root.CFrame = env.CFrame.new(x, y, z)
+                local cur = root.CFrame
+                if cur ~= nil and cur.Rotation ~= nil then
+                    root.CFrame = env.CFrame.new(x, y, z) * cur.Rotation
+                else
+                    root.CFrame = env.CFrame.new(x, y, z)
+                end
                 root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
             end
         end,
@@ -6143,7 +6406,12 @@ function main.start(env)
             local character = localPlayer.Character
             local root = character and character:FindFirstChild("HumanoidRootPart")
             if root ~= nil then
-                root.CFrame = env.CFrame.new(x, y, z)
+                local cur = root.CFrame
+                if cur ~= nil and cur.Rotation ~= nil then
+                    root.CFrame = env.CFrame.new(x, y, z) * cur.Rotation
+                else
+                    root.CFrame = env.CFrame.new(x, y, z)
+                end
                 root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
             end
         end,
@@ -7385,251 +7653,18 @@ function main.start(env)
         end)
     end
 
-    -- the auto farm, see autofarm.lua: the character is sent to an item through the glider, settles, then the key
-    -- of the prompt is held
-    farm = autofarm.new({
-        moveTo = function(x, y, z)
-            walker:goTo(x, y, z)
-        end,
-        arrived = function()
-            return walker:phase() == "arrived"
-        end,
-        stopMoving = function()
-            walker:stop()
-        end,
-        holdBegin = function(prompt)
-            prompt:InputHoldBegin()
-        end,
-        holdEnd = function(prompt)
-            prompt:InputHoldEnd()
-        end,
+    -- YBA runtime bridge: AutoFarm + Roam + Server Hop + Stack Check + Auto Stand/Shiny + Auto Storyline/Prestige + NPCs
+    handle._yba = yba_bridge.new({
+        env = env,
+        game = game,
+        workspace = workspace,
+        playersService = playersService,
+        localPlayer = localPlayer,
+        walker = walker,
+        noclipper = noclipper,
+        ui = ui,
+        warn = warn,
     })
-
-    -- the roam: when the farm has nothing to go for, the glider amb­les to a waypoint so new spawns come in sight.
-    -- Three sources of waypoints, picked in order (yba_spawner_probe showed the game keeps spawn coordinates on the
-    -- server and the client never sees them; the trick is to use the live items we already see as goals, since the
-    -- paths between them cover the places that spawn things):
-    --   1. any live model in Workspace.Item_Spawns.Items, even if not of a kind the user picked — the glider passes
-    --      others on the way, and the farm takes anything streamed in while we move
-    --   2. a point from the spawn history (where models have appeared before), old enough to have respawned
-    --   3. a scored random point around the character (last resort), with a short memory of recent picks and a
-    --      radius that grows the longer the farm goes dry
-    -- a filter that excludes the user's own character is rebuilt as the character respawns
-    local roamParams = env.RaycastParams.new()
-    roamParams.FilterType = env.Enum.RaycastFilterType.Exclude
-    roamParams.IgnoreWater = false
-    local lastRoam = -math.huge
-    local lastTakenAt = -math.huge
-    local lastTakenCount = 0
-    local roamMemory = {}               -- recent random-roam waypoints: { x, y, z, at }
-    local roamMemoryMax = 8
-    local recentWaypoints = {}          -- where the glider last tried to go to (for the "do not re-pick" check)
-    local recentWaypointsMax = 6
-    local recentWaypointCooldown = 20   -- seconds a visited waypoint is not picked again
-    local spawnHistory = {}             -- { x, y, z, at } of models seen in Workspace.Item_Spawns.Items
-    local spawnHistoryMax = 150
-    local spawnHistoryMinAge = 60       -- seconds: a history point is reused only after this long (so the server has respawned)
-    local roam_cooldown = 0.4
-    local tries_per_pick = 8
-    local dry_grow_after = 20
-    local dry_grow_cap = 3.0
-
-    local function remember(x, y, z, at)
-        table.insert(roamMemory, 1, { x = x, y = y, z = z, at = at })
-        while #roamMemory > roamMemoryMax do
-            table.remove(roamMemory)
-        end
-    end
-
-    local function noteWaypoint(x, y, z, at)
-        table.insert(recentWaypoints, 1, { x = x, y = y, z = z, at = at })
-        while #recentWaypoints > recentWaypointsMax do
-            table.remove(recentWaypoints)
-        end
-    end
-
-    local function isRecentWaypoint(x, z, now)
-        for _, p in recentWaypoints do
-            if now - p.at < recentWaypointCooldown then
-                local dx, dz = x - p.x, z - p.z
-                if dx * dx + dz * dz < 25 * 25 then
-                    return true
-                end
-            end
-        end
-        return false
-    end
-
-    -- "центральная" часть модели — верхняя BasePart, как в пробе; nil если BasePart'ов нет
-    local function modelCenter(model)
-        local center, topY = nil, -math.huge
-        for _, desc in model:GetDescendants() do
-            if desc:IsA("BasePart") and desc.Position.Y > topY then
-                topY = desc.Position.Y
-                center = desc
-            end
-        end
-        return center and center.Position or nil
-    end
-
-    local function recordSpawn(x, y, z, at)
-        table.insert(spawnHistory, { x = x, y = y, z = z, at = at })
-        while #spawnHistory > spawnHistoryMax do
-            table.remove(spawnHistory, 1)
-        end
-    end
-
-    -- слушатель Items/.ChildAdded — помечает каждый спавн как исторически известную точку
-    local function hookSpawnHistory()
-        local spawnFolder = workspace:FindFirstChild("Item_Spawns")
-        local itemsFolder = spawnFolder and spawnFolder:FindFirstChild("Items")
-        if itemsFolder == nil then
-            return
-        end
-        for _, model in itemsFolder:GetChildren() do
-            local p = modelCenter(model)
-            if p ~= nil then
-                recordSpawn(p.X, p.Y, p.Z, env.clock())
-            end
-        end
-        -- при добавлении модели нужно подождать чтобы descendants появились
-        pcall(function()
-            table.insert(connections, itemsFolder.ChildAdded:Connect(function(model)
-                env.task.wait(0.1)
-                local p = modelCenter(model)
-                if p ~= nil then
-                    recordSpawn(p.X, p.Y, p.Z, env.clock())
-                end
-            end))
-        end)
-    end
-    if modes.detect(universeId) == "Yba" and env.task ~= nil then
-        env.task.spawn(hookSpawnHistory)
-    end
-
-    -- waypoint #1: любая живая модель в Workspace.Item_Spawns.Items, не недавно посещённая
-    local function pickLiveItem(cx, cy, cz, now)
-        local spawnFolder = workspace:FindFirstChild("Item_Spawns")
-        local itemsFolder = spawnFolder and spawnFolder:FindFirstChild("Items")
-        if itemsFolder == nil then
-            return nil, nil, nil
-        end
-        local best, bestD2 = nil, math.huge
-        for _, model in itemsFolder:GetChildren() do
-            local p = modelCenter(model)
-            if p ~= nil and not isRecentWaypoint(p.X, p.Z, now) then
-                local dx, dy, dz = p.X - cx, p.Y - cy, p.Z - cz
-                local d2 = dx * dx + dy * dy + dz * dz
-                if d2 < bestD2 then
-                    bestD2 = d2
-                    best = p
-                end
-            end
-        end
-        if best == nil then
-            return nil, nil, nil
-        end
-        return best.X, best.Y + 2.5, best.Z
-    end
-
-    -- waypoint #2: user-hand-picked точки из src/yba_waypoints.lua, цикл по порядку. Пропускаем те, что находятся
-    -- в arrivedRadius от персонажа — не стоим на точке, в которой только что были
-    local waypointIdx = 0
-    local function pickUserWaypoint(cx, cz)
-        local n = #yba_waypoints
-        if n == 0 then
-            return nil, nil, nil
-        end
-        local arrivedRadius = 30            -- студов: ближе — считаем что уже тут, идём к следующему
-        for _ = 1, n do
-            waypointIdx = (waypointIdx % n) + 1
-            local p = yba_waypoints[waypointIdx]
-            local dx, dz = p.x - cx, p.z - cz
-            if dx * dx + dz * dz > arrivedRadius * arrivedRadius then
-                return p.x, p.y + 2.5, p.z
-            end
-        end
-        -- все точки близко к персонажу (невероятно): возвращаем текущую, пусть глайдер постоит
-        local p = yba_waypoints[waypointIdx]
-        return p.x, p.y + 2.5, p.z
-    end
-
-    -- waypoint #3: точка из истории спавнов (где раньше был предмет), давностью ≥ spawnHistoryMinAge
-    local function pickHistoryPoint(cx, cy, cz, now)
-        local best, bestScore = nil, -math.huge
-        for _, p in spawnHistory do
-            if now - p.at >= spawnHistoryMinAge and not isRecentWaypoint(p.x, p.z, now) then
-                local dx, dz = p.x - cx, p.z - cz
-                local d2 = dx * dx + dz * dz
-                -- ближе — лучше, но слегка штрафуем совсем близкие (<30 студ) чтоб не прыгать на месте
-                local score = -d2
-                if d2 < 900 then score -= 10000 end
-                if score > bestScore then
-                    bestScore = score
-                    best = p
-                end
-            end
-        end
-        if best == nil then
-            return nil, nil, nil
-        end
-        return best.x, best.y + 2.5, best.z
-    end
-
-    -- waypoint #3: случайная точка (старый поведение) — fallback
-    local function pickRoamPoint(cx, cy, cz, baseRadius, now)
-        local character = localPlayer.Character
-        roamParams.FilterDescendantsInstances = character and { character } or {}
-
-        -- stretch the radius while the farm has been dry: more ground covered means more chance to touch a spawn
-        local dry = now - lastTakenAt
-        local factor = 1
-        if dry > dry_grow_after then
-            factor = 1 + math.min(dry_grow_cap - 1, (dry - dry_grow_after) / 15)
-        end
-        local radius = baseRadius * factor
-
-        local best = nil
-        local bestScore = -math.huge
-        for _ = 1, tries_per_pick do
-            local angle = math.random() * math.pi * 2
-            local r = radius * (0.5 + math.random() * 0.5)      -- 50..100% of radius
-            local tx = cx + math.cos(angle) * r
-            local tz = cz + math.sin(angle) * r
-
-            local ray = workspace:Raycast(env.Vector3.new(tx, cy + 500, tz), env.Vector3.new(0, -2000, 0), roamParams)
-            if ray == nil then
-                continue        -- void below: no ground to stand on
-            end
-
-            -- score: start at the chosen distance (so a 100% pick beats a 50% pick); subtract repulsion from recent
-            -- waypoints and from the character's current spot, so the roam actually moves to new ground
-            local score = r
-            local hit = ray.Position
-            for _, past in roamMemory do
-                local dx, dz = hit.X - past.x, hit.Z - past.z
-                local d2 = dx * dx + dz * dz
-                if d2 < radius * radius then
-                    score -= (radius - math.sqrt(d2)) * 0.6
-                end
-            end
-            local ownDx, ownDz = hit.X - cx, hit.Z - cz
-            local ownD = math.sqrt(ownDx * ownDx + ownDz * ownDz)
-            if ownD < radius * 0.3 then
-                score -= (radius * 0.3 - ownD) * 1.5
-            end
-
-            if score > bestScore then
-                bestScore = score
-                best = { x = hit.X, y = hit.Y + 5, z = hit.Z }
-            end
-        end
-
-        if best == nil then
-            return nil
-        end
-        return best.x, best.y, best.z
-    end
 
     -- the fly guard: runs on every frame while the fly's keypicker says it is on, moves the character through
     -- fly:step. Reads WASD + Space + Shift directly from UserInputService; the menu holds the key picker
@@ -7658,78 +7693,6 @@ function main.start(env)
         flyer:step(dt, forward, right, up, cam.CFrame, s.fly.speed or 60)
     end, function(message)
         warn("Calcite: the fly stopped after an error\n" .. tostring(message))
-    end)
-
-    local lastWalk = nil
-    farmGuard = guard.new(function(now, haveLocal, localX, localY, localZ)
-        local s = current
-        local dt = if lastWalk == nil then 1 / 60 else math.max(0, math.min(0.1, now - lastWalk))
-        if lastWalk == nil then
-            lastTakenAt = now       -- so the dry-grow timer starts counting from the first tick, not from -inf
-        end
-        lastWalk = now
-        if type(s.farm.speed) == "number" and s.farm.speed > 0 then
-            walker.maxSpeed = s.farm.speed
-        end
-        walker:step(dt)
-        if haveLocal then
-            local target = farm:update(now, items.entries, s.farm.kinds, function(entry)
-                return items:position(entry)
-            end, localX, localY, localZ)
-
-            -- reset the dry timer whenever the farm's own counter goes up: the radius returns to the setting value
-            -- and the memory is cleared so the next roam does not immediately bounce off the spot we picked at
-            if farm.taken ~= lastTakenCount then
-                lastTakenCount = farm.taken
-                lastTakenAt = now
-                table.clear(roamMemory)
-            end
-
-            -- nothing in the catalogue to go for right now: the glider amb­les to a chosen point so new spawns are
-            -- pulled into view. The pick goes in order:
-            --   live model in Items/ (even off-category — we might stream a wanted one on the way)
-            --   → user's hand-picked waypoint (yba_waypoints.lua) cycled in order
-            --   → old spawn-history point (place that used to have an item, long enough ago to have respawned)
-            --   → scored random point (last resort)
-            -- Not run while the glider is still on the way; only when roaming is on in the mode
-            if target == nil and s.farm.roam and now - lastRoam >= roam_cooldown then
-                local phase = walker:phase()
-                if phase ~= "going" then
-                    local rx, ry, rz = pickLiveItem(localX, localY, localZ, now)
-                    local source = "live"
-                    if rx == nil then
-                        rx, ry, rz = pickUserWaypoint(localX, localZ)
-                        source = "user"
-                    end
-                    if rx == nil then
-                        rx, ry, rz = pickHistoryPoint(localX, localY, localZ, now)
-                        source = "history"
-                    end
-                    if rx == nil then
-                        rx, ry, rz = pickRoamPoint(localX, localY, localZ, s.farm.roamRadius, now)
-                        source = "random"
-                    end
-                    if rx ~= nil then
-                        walker:goTo(rx, ry, rz)
-                        noteWaypoint(rx, ry, rz, now)
-                        if source == "random" then
-                            remember(rx, ry, rz, now)
-                        end
-                        lastRoam = now
-                    end
-                end
-            end
-        else
-            farm:stop()
-        end
-        ui.setTaken(farm.taken)
-    end, function(message)
-        pcall(function()
-            farm:stop()
-        end)
-        warn("Calcite: the auto farm stopped after an error\n" .. tostring(message))
-        ui.notify("Calcite", "Ошибка автофарма, он остановлен. Подробности в консоли. Чтобы включить снова, "
-            .. "переключи «Включить» на вкладке AutoFarm.")
     end)
 
     hopGuard = guard.new(function()
@@ -7819,8 +7782,8 @@ function main.start(env)
         -- between scripts (getgenv), when something does not work and has to be looked at
         D:set(shared.CalciteDiagnostics == true, now)
 
-        -- the auto farm takes the items the esp of items finds
-        setItems(s.items.enabled or s.farm.enabled)
+        -- the auto farm (and rare spawn notifier) takes the items the esp of items finds
+        setItems(s.items.enabled or s.farm.enabled or (mode == "Yba" and s.farm.notifyRare))
         setSounds(s.sounds)
         setGrenades(s.grenades)
         setClouds(s.clouds)
@@ -7832,7 +7795,7 @@ function main.start(env)
         if itemsOn and items.dirty then
             items:settle()
             lastSettle = now
-            ui.setCounts(items.found, items:match(s.items.kinds))
+            ui.setCounts(items.found, items:match(s.items.kinds, s.items.itemNames))
         end
 
         if now - lastSlow >= slow_interval then
@@ -8113,7 +8076,7 @@ function main.start(env)
                     items:settle()
                 end
 
-                ui.setCounts(items.found, items:match(s.items.kinds))
+                ui.setCounts(items.found, items:match(s.items.kinds, s.items.itemNames))
             end
         end
 
@@ -8330,16 +8293,17 @@ function main.start(env)
             end
         end
 
-        -- one step of the auto farm: it moves the character, so not while there is none
-        if s.farm.enabled and itemsOn then
-            farmGuard.run(now, haveLocal, localX, localY, localZ)
-        elseif farm.state ~= "idle" then
-            farm:stop()
-        end
-
         -- one step of the fly: the guard checks on its own whether the fly is on and the key is held
+        local flyActive = s.fly ~= nil and s.fly.enabled and haveLocal
+            and not ui.menuOpen() and focused() and ui.flyHeld()
         if s.fly ~= nil and s.fly.enabled and haveLocal then
             flyGuard.run(now)
+        end
+
+        -- YBA bridge: AutoFarm + Roam + Server Hop + Auto Stand/Shiny + Auto Storyline/Prestige + Auto NoClip
+        -- Yields movement automatically while manual Fly is active
+        if handle._yba ~= nil then
+            handle._yba.step(now, s, mode, itemsOn, items, haveLocal, localX, localY, localZ, flyActive)
         end
 
         -- Fullbright: применяет Lighting-свойства каждый тик пока включено (игра может их перезаписывать);
@@ -8872,6 +8836,7 @@ local modes = require("./modes")
 local status = require("./status")
 local steal_egg_data = require("./steal_egg_data")
 local yba_npcs = require("./yba_npcs")
+local yba_roller = require("./yba_roller")
 local i18n = require("./i18n")
 local ui_localize = require("./ui_localize")
 local ui_style = require("./ui_style")
@@ -8908,6 +8873,136 @@ local function syncKeyActive(opt)
     end
     local okState, state = pcall(function() return opt:GetState() end)
     return okState and state == true
+end
+
+-- Builds extended YBA UI controls outside menu.create to keep its Luau -O0 register count well below 200.
+local function addYbaControls(farmTab, farmGroup, itemsGroup, flyGroup, settings, deps, toggle, slider, Options, Toggles, ybaUi)
+    local allItemNames = item_kinds.allNames()
+
+    -- Item ESP exact filter (optional whitelist; empty = categories)
+    itemsGroup:AddDropdown("ItemExactNames", {
+        Text = "Конкретные предметы",
+        Values = allItemNames,
+        Default = {},
+        Multi = true,
+    })
+    Options.ItemExactNames:OnChanged(function()
+        local chosen = Options.ItemExactNames.Value or {}
+        table.clear(settings.items.itemNames)
+        for name, on in chosen do
+            if on == true then
+                settings.items.itemNames[name] = true
+            end
+        end
+    end)
+
+    -- AutoFarm extended filters, stack limit, rare priority & server hop (placed AFTER farmCount so labels[2] stays unchanged)
+    farmGroup:AddDropdown("FarmItemNames", {
+        Text = "Конкретные предметы (пусто = категории)",
+        Values = allItemNames,
+        Default = {},
+        Multi = true,
+    })
+    Options.FarmItemNames:OnChanged(function()
+        local chosen = Options.FarmItemNames.Value or {}
+        table.clear(settings.farm.itemNames)
+        for name, on in chosen do
+            if on == true then
+                settings.farm.itemNames[name] = true
+            end
+        end
+    end)
+    toggle(farmGroup, "FarmCheckStack", "Проверка лимита стака", settings.farm, "checkStack")
+    toggle(farmGroup, "FarmPrioritizeRare", "Приоритет редких предметов", settings.farm, "prioritizeRare")
+    toggle(farmGroup, "FarmNotifyRare", "Уведомлять о редких и Jesus", settings.farm, "notifyRare")
+    toggle(farmGroup, "FarmHopEmpty", "Смена сервера если пусто", settings.farm, "hopWhenEmpty")
+    slider(farmGroup, "FarmHopAfter", "Ждать перед сменой", settings.farm, "hopAfter", 15, 180, " с")
+    farmGroup:AddButton({
+        Text = "Сменить сервер сейчас",
+        Func = function()
+            if deps.onYbaServerHop ~= nil then
+                deps.onYbaServerHop()
+            end
+        end,
+    })
+
+    -- Fly NoClip option
+    toggle(flyGroup, "FlyNoClip", "NoClip при полёте", settings.fly, "noclip")
+
+    -- Auto Stand / Auto Shiny groupbox (right column of AutoFarm)
+    ybaUi.ybaStandGroup = farmTab:AddRightGroupbox("Auto Stand / Shiny")
+    ybaUi.ybaStandGroup:AddToggle("YbaStandEnabled", { Text = "Включить", Default = settings.ybaStand.enabled })
+    Toggles.YbaStandEnabled:OnChanged(function()
+        settings.ybaStand.enabled = Toggles.YbaStandEnabled.Value
+        if settings.ybaStand.enabled and deps.onYbaStandEnabled ~= nil then
+            deps.onYbaStandEnabled()
+        end
+    end)
+    ybaUi.ybaStandGroup:AddDropdown("YbaStandItem", {
+        Text = "Предмет крутки",
+        Values = yba_roller.items,
+        Default = table.find(yba_roller.items, settings.ybaStand.useItem) or 1,
+    })
+    Options.YbaStandItem:OnChanged(function()
+        settings.ybaStand.useItem = Options.YbaStandItem.Value or "Mysterious Arrow"
+    end)
+    ybaUi.ybaStandGroup:AddDropdown("YbaStandTargets", {
+        Text = "Целевые стенды",
+        Values = yba_roller.stands,
+        Default = {},
+        Multi = true,
+    })
+    Options.YbaStandTargets:OnChanged(function()
+        local chosen = Options.YbaStandTargets.Value or {}
+        table.clear(settings.ybaStand.targetStands)
+        for name, on in chosen do
+            if on == true then
+                settings.ybaStand.targetStands[name] = true
+            end
+        end
+    end)
+    toggle(ybaUi.ybaStandGroup, "YbaStandShiny", "Стоп на любом Shiny", settings.ybaStand, "stopOnShiny")
+    ybaUi.ybaStandGroup:AddSlider("YbaStandPity", {
+        Text = "Стоп на Pity (0 = выкл)",
+        Default = settings.ybaStand.stopAtPity or 0,
+        Min = 0,
+        Max = 10,
+        Rounding = 1,
+        Suffix = "%",
+    })
+    Options.YbaStandPity:OnChanged(function()
+        settings.ybaStand.stopAtPity = Options.YbaStandPity.Value
+    end)
+    ybaUi.ybaStandStatus = ybaUi.ybaStandGroup:AddLabel("Статус: Ожидание | Круток: 0 | Pity: 1.00%", true)
+
+    -- Auto Storyline + Auto Prestige groupbox (right column of AutoFarm)
+    ybaUi.ybaStoryGroup = farmTab:AddRightGroupbox("Auto Storyline / Prestige")
+    ybaUi.ybaStoryGroup:AddToggle("YbaStoryEnabled", { Text = "Auto Storyline (#1–#14)", Default = settings.ybaStory.enabled })
+    Toggles.YbaStoryEnabled:OnChanged(function()
+        settings.ybaStory.enabled = Toggles.YbaStoryEnabled.Value
+        if settings.ybaStory.enabled and deps.onYbaStoryEnabled ~= nil then
+            deps.onYbaStoryEnabled()
+        end
+    end)
+    ybaUi.ybaStoryGroup:AddToggle("YbaPrestigeEnabled", { Text = "Auto Prestige (до 3)", Default = settings.ybaStory.autoPrestige })
+    Toggles.YbaPrestigeEnabled:OnChanged(function()
+        settings.ybaStory.autoPrestige = Toggles.YbaPrestigeEnabled.Value
+        if settings.ybaStory.autoPrestige and deps.onYbaStoryEnabled ~= nil then
+            deps.onYbaStoryEnabled()
+        end
+    end)
+    local methods = { "Below", "Behind", "Above" }
+    ybaUi.ybaStoryGroup:AddDropdown("YbaStoryMethod", {
+        Text = "Позиция в бою",
+        Values = methods,
+        Default = table.find(methods, settings.ybaStory.method) or 1,
+    })
+    Options.YbaStoryMethod:OnChanged(function()
+        settings.ybaStory.method = Options.YbaStoryMethod.Value or "Below"
+    end)
+    slider(ybaUi.ybaStoryGroup, "YbaStoryDistance", "Дистанция боя", settings.ybaStory, "distance", 3, 14, " ст")
+    toggle(ybaUi.ybaStoryGroup, "YbaStorySkills", "Использовать скиллы", settings.ybaStory, "autoSkills")
+    ybaUi.ybaStoryStatus = ybaUi.ybaStoryGroup:AddLabel("Сюжет: Ожидание", true)
 end
 
 function menu.create(deps)
@@ -9680,6 +9775,7 @@ function menu.create(deps)
     flyGroup:AddLabel("WASD + Пробел (вверх) + ЛевыйShift (вниз). Направление по камере. Та же техника что и у " ..
         "глайдера автофарма: прямая установка CFrame каждый кадр. ПКМ по «Включено» — назначить клавишу и режим " ..
         "(всегда/удерживать/переключать).", true)
+    addYbaControls(farmTab, farmGroup, itemsGroup, flyGroup, settings, deps, toggle, slider, Options, Toggles, soFarm)
 
     -- NoClip: CanCollide=false на всех BaseParts персонажа каждый кадр (noclip.lua). Town-only
     local noclipGroup = playerTab:AddRightGroupbox("NoClip")
@@ -9788,11 +9884,18 @@ function menu.create(deps)
         npcTab:SetVisible(modes.has(mode, "Npc"))
         stealTab:SetVisible(modes.has(mode, "Steal"))
         teleportTab:SetVisible(modes.has(mode, "Teleport"))
-        farmTab:SetVisible(modes.has(mode, "AutoFarm") or modes.has(mode, "StandOutPickup")
+        farmTab:SetVisible(modes.has(mode, "AutoFarm") or modes.has(mode, "YbaStand")
+            or modes.has(mode, "YbaStory") or modes.has(mode, "StandOutPickup")
             or modes.has(mode, "StandOutMobs") or modes.has(mode, "StandOutBounty")
             or modes.has(mode, "StandOutQuests") or modes.has(mode, "StandOutRaid")
             or modes.has(mode, "StandOutGarden"))
         farmGroup:SetVisible(modes.has(mode, "AutoFarm"))
+        if soFarm.ybaStandGroup ~= nil then
+            soFarm.ybaStandGroup:SetVisible(modes.has(mode, "YbaStand"))
+        end
+        if soFarm.ybaStoryGroup ~= nil then
+            soFarm.ybaStoryGroup:SetVisible(modes.has(mode, "YbaStory"))
+        end
         soFarm.itemGroup:SetVisible(modes.has(mode, "StandOutPickup"))
         soFarm.mobGroup:SetVisible(modes.has(mode, "StandOutMobs"))
         soFarm.cfgGroup:SetVisible(modes.has(mode, "StandOutMobs") or modes.has(mode, "StandOutBounty")
@@ -9925,6 +10028,22 @@ function menu.create(deps)
         if text ~= soFarm.shownGarden then
             soFarm.shownGarden = text
             soFarm.gardenStatus:SetText(text)
+        end
+    end
+
+    function ui.setYbaStand(statusText, rolled, pityPct)
+        local text = string.format("Статус: %s | Круток: %d | Pity: %.2f%%", statusText or "Ожидание", rolled or 0, pityPct or 1)
+        if text ~= soFarm.shownYbaStand and soFarm.ybaStandStatus ~= nil then
+            soFarm.shownYbaStand = text
+            soFarm.ybaStandStatus:SetText(text)
+        end
+    end
+
+    function ui.setYbaStory(statusText)
+        local text = "Сюжет: " .. tostring(statusText or "Ожидание")
+        if text ~= soFarm.shownYbaStory and soFarm.ybaStoryStatus ~= nil then
+            soFarm.shownYbaStory = text
+            soFarm.ybaStoryStatus:SetText(text)
         end
     end
 
@@ -10118,7 +10237,7 @@ modes.choices = { "Auto", "Universal", "Yba", "Strike", "StealEgg", "Town", "Mvs
 local features = {
     Universal = { Players = true, Health = true, TeamCheck = true, Aim = true },
     -- no teams in this game
-    Yba = { Players = true, Health = true, Items = true, Statuses = true, Kit = true, TimeErase = true, AutoFarm = true, Fly = true, Npc = true },
+    Yba = { Players = true, Health = true, Items = true, Statuses = true, Kit = true, TimeErase = true, AutoFarm = true, Fly = true, Npc = true, YbaStand = true, YbaStory = true },
     Strike = {
         Players = true, Health = true, TeamCheck = true, OwnCharacters = true, Ping = true, Weapon = true, LastSeen = true,
         Sounds = true, Grenades = true, Aim = true, Bhop = true, Spectators = true, Wallbang = true, AutoStop = true,
@@ -11333,6 +11452,7 @@ function settings.defaults(mode)
         fly = {
             enabled = false,
             speed = 60,
+            noclip = true,
         },
         -- Fullbright for Town: убирает ночь/туман/тени через Lighting (fullbright.lua)
         fullbright = {
@@ -11517,6 +11637,12 @@ function settings.defaults(mode)
         farm = {
             enabled = false,
             kinds = item_kinds.defaults(),
+            itemNames = {},         -- optional exact-item whitelist (empty = use kinds categories)
+            checkStack = true,      -- skip items whose Backpack stack reached YBA max cap
+            prioritizeRare = true,  -- prefer & preempt for rare items (Lucky Arrow, Pure Roka, Corpse parts...)
+            notifyRare = false,     -- notify on rare item spawns and Jesus NPC
+            hopWhenEmpty = false,   -- server hop after dry timeout
+            hopAfter = 45,          -- seconds without pickups before server hopping
             -- when the farm has nothing in sight, the glider ambles to a random point near the character so new
             -- spawns (and whatever a nearby player drops) come in. On this game the server has no streaming radius
             -- (yba_items_probe says StreamingEnabled=false), but spawn density is low on quiet servers, so the only
@@ -11525,10 +11651,27 @@ function settings.defaults(mode)
             roamRadius = 350,       -- studs around the current spot the roam picks the next waypoint in
             speed = 1800,           -- studs/sec the glider moves at (same as Slowc2960's observed pace by default)
         },
+        -- YBA Auto Stand / Auto Shiny roller (yba_roller.lua)
+        ybaStand = {
+            enabled = false,
+            useItem = "Mysterious Arrow",
+            targetStands = {},      -- { ["Star Platinum"] = true, ... }
+            stopOnShiny = true,
+            stopAtPity = 0,         -- 0 = disabled; otherwise stop at >= N% pity
+        },
+        -- YBA Auto Storyline (#1..#14) + Auto Prestige (yba_story.lua)
+        ybaStory = {
+            enabled = false,
+            autoPrestige = false,
+            method = "Below",       -- "Below" | "Behind" | "Above"
+            distance = 6,
+            autoSkills = true,
+        },
         -- labels on the things the player can interact with (anything that shows a "press E" prompt)
         items = {
             enabled = false,
             kinds = item_kinds.defaults(),                      -- the kinds shown (ids of item_kinds)
+            itemNames = {},                                     -- optional exact-item whitelist
             maxDistance = 300,                                  -- studs
             color = { 255, 209, 64 },
         },
@@ -11598,6 +11741,8 @@ function settings.inEffectInto(out, s, mode)
     local standOutRaid = copyInto(reusing and e.standOutRaid or nil, s.standOutRaid)
     local standOutGarden = copyInto(reusing and e.standOutGarden or nil, s.standOutGarden)
     local standOutPriority = copyInto(reusing and e.standOutPriority or nil, s.standOutPriority)
+    local ybaStand = copyInto(reusing and e.ybaStand or nil, s.ybaStand)
+    local ybaStory = copyInto(reusing and e.ybaStory or nil, s.ybaStory)
     local walkSpeed = copyInto(reusing and e.walkSpeed or nil, s.walkSpeed)
     local jumpPower = copyInto(reusing and e.jumpPower or nil, s.jumpPower)
     local watermark = copyInto(reusing and e.watermark or nil, s.watermark)
@@ -11641,6 +11786,8 @@ function settings.inEffectInto(out, s, mode)
     e.standOutRaid = standOutRaid
     e.standOutGarden = standOutGarden
     e.standOutPriority = standOutPriority
+    e.ybaStand = ybaStand
+    e.ybaStory = ybaStory
     e.walkSpeed = walkSpeed
     e.jumpPower = jumpPower
     e.watermark = watermark
@@ -11656,6 +11803,13 @@ function settings.inEffectInto(out, s, mode)
     end
     if not modes.has(mode, "AutoFarm") then
         e.farm.enabled = false
+    end
+    if not modes.has(mode, "YbaStand") then
+        e.ybaStand.enabled = false
+    end
+    if not modes.has(mode, "YbaStory") then
+        e.ybaStory.enabled = false
+        e.ybaStory.autoPrestige = false
     end
     if not modes.has(mode, "Steal") then
         e.steal.enabled = false
@@ -26832,6 +26986,907 @@ end
 return weapon
 end
 
+__modules["yba_bridge"] = function(require)
+-- Runtime bridge for YBA features: AutoFarm + Roam + Server Hop + Inventory Stack Check + Rare/Jesus Notifier +
+-- Auto Stand/Shiny + Auto Storyline/Prestige + NPC dialogues + Anti-AFK + Auto NoClip.
+-- Keeps main.lua clean and well under Luau's 200-register -O0 limit.
+local autofarm = require("./autofarm")
+local guard = require("./guard")
+local item_kinds = require("./item_kinds")
+local yba_roam = require("./yba_roam")
+local yba_roller = require("./yba_roller")
+local yba_story = require("./yba_story")
+
+local yba_bridge = {}
+
+local NEGATIVE_OPTIONS = {
+    "nevermind", "no", "nope", "goodbye", "bye", "exit", "leave", "cancel", "nothing", "nah",
+}
+
+local function isNegativeText(text)
+    if type(text) ~= "string" then
+        return false
+    end
+    local low = string.lower(string.match(text, "^%s*(.-)%s*$"))
+    if low == "" then
+        return true
+    end
+    for _, word in NEGATIVE_OPTIONS do
+        if low == word or string.sub(low, 1, #word + 1) == word .. " " or string.sub(low, 1, #word + 1) == word .. "," or string.sub(low, 1, #word + 1) == word .. "." then
+            return true
+        end
+    end
+    return false
+end
+
+-- Helper: top-most BasePart position of a model in Workspace.Item_Spawns.Items
+local function modelCenter(model)
+    local center, topY = nil, -math.huge
+    local ok, descs = pcall(function() return model:GetDescendants() end)
+    if not ok or type(descs) ~= "table" then
+        return nil
+    end
+    for _, desc in descs do
+        local isPart = false
+        pcall(function() isPart = desc:IsA("BasePart") end)
+        if isPart then
+            local pos = desc.Position
+            if pos ~= nil and pos.Y > topY then
+                topY = pos.Y
+                center = desc
+            end
+        end
+    end
+    return center and center.Position or nil
+end
+
+-- Creates the YBA bridge controller.
+-- ctx: { env, game, workspace, playersService, localPlayer, walker, noclipper, ui, warn }
+function yba_bridge.new(ctx)
+    local env = ctx.env
+    local game = ctx.game
+    local workspace = ctx.workspace
+    local playersService = ctx.playersService
+    local localPlayer = ctx.localPlayer
+    local walker = ctx.walker
+    local noclipper = ctx.noclipper
+    local ui = ctx.ui
+    local warnFn = ctx.warn or function() end
+
+    local state = {
+        connections = {},
+        spawnHooked = nil,          -- Instance of Item_Spawns.Items currently hooked
+        antiAfkConn = nil,
+        hopping = false,
+        lastWalk = nil,
+        invCounts = {},
+        invAt = -math.huge,
+        notifiedRare = {},          -- prompt/model -> true
+        jesusNotified = false,
+        lastJesusCheck = -math.huge,
+        wasAutoNoclip = false,
+    }
+
+    local roamParams = nil
+    pcall(function()
+        roamParams = env.RaycastParams.new()
+        roamParams.FilterType = env.Enum.RaycastFilterType.Exclude
+        roamParams.IgnoreWater = false
+    end)
+
+    -- Moves root preserving rotation (unless lookAt is given) and zeroes linear velocity
+    local function setRootCFrame(x, y, z, lookAtX, lookAtY, lookAtZ)
+        local character = localPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root == nil then
+            return
+        end
+        if lookAtX ~= nil and env.CFrame.lookAt ~= nil then
+            root.CFrame = env.CFrame.lookAt(env.Vector3.new(x, y, z), env.Vector3.new(lookAtX, lookAtY, lookAtZ))
+        else
+            local cur = root.CFrame
+            if cur ~= nil and cur.Rotation ~= nil then
+                root.CFrame = env.CFrame.new(x, y, z) * cur.Rotation
+            else
+                root.CFrame = env.CFrame.new(x, y, z)
+            end
+        end
+        root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
+    end
+
+    local function getInventoryCounts(now)
+        if now - state.invAt >= 0.4 then
+            state.invAt = now
+            local bp = nil
+            pcall(function() bp = localPlayer:FindFirstChildOfClass("Backpack") end)
+            state.invCounts = yba_roam.countInventory(bp, localPlayer.Character)
+        end
+        return state.invCounts
+    end
+
+    local function isItemFull(name)
+        local counts = getInventoryCounts(env.clock())
+        return yba_roam.isFull(counts, name)
+    end
+
+    -- Triggers an NPC dialogue in Workspace.Dialogues via fireproximityprompt
+    local function callNpc(dialogueValue, modelName, silent)
+        local dialogues = workspace:FindFirstChild("Dialogues")
+        if dialogues == nil then
+            if not silent then
+                ui.notify("Calcite", "Нет папки Workspace.Dialogues (не YBA?)")
+            end
+            return false
+        end
+
+        local target = nil
+        for _, model in dialogues:GetChildren() do
+            local isModel = false
+            pcall(function() isModel = model:IsA("Model") end)
+            if isModel then
+                if modelName ~= nil then
+                    if model.Name == modelName then
+                        target = model
+                        break
+                    end
+                else
+                    local sv = model:FindFirstChild("Dialogue")
+                    local isStr = false
+                    pcall(function() isStr = sv ~= nil and sv:IsA("StringValue") end)
+                    if isStr and sv.Value == dialogueValue then
+                        target = model
+                        break
+                    end
+                end
+            end
+        end
+
+        if target == nil then
+            if not silent then
+                ui.notify("Calcite", "NPC '" .. tostring(modelName or dialogueValue) .. "' сейчас не в мире (может ещё не заспавнился)")
+            end
+            return false
+        end
+
+        local prompt = nil
+        for _, d in target:GetDescendants() do
+            local isPrompt = false
+            pcall(function() isPrompt = d:IsA("ProximityPrompt") end)
+            if isPrompt then
+                prompt = d
+                break
+            end
+        end
+        if prompt == nil then
+            if not silent then
+                ui.notify("Calcite", "У NPC '" .. target.Name .. "' нет ProximityPrompt")
+            end
+            return false
+        end
+
+        if type(env.fireproximityprompt) ~= "function" then
+            if not silent then
+                ui.notify("Calcite", "executor не предоставляет fireproximityprompt — нужен другой")
+            end
+            return false
+        end
+
+        local ok, err = pcall(env.fireproximityprompt, prompt)
+        if not ok then
+            if not silent then
+                ui.notify("Calcite", "fireproximityprompt упал: " .. tostring(err))
+            end
+            return false
+        end
+        return true
+    end
+
+    local function getRemoteEvent()
+        local ch = localPlayer.Character
+        return ch and ch:FindFirstChild("RemoteEvent") or nil
+    end
+
+    local function getRemoteFunction()
+        local ch = localPlayer.Character
+        return ch and ch:FindFirstChild("RemoteFunction") or nil
+    end
+
+    local function getDialogueGui()
+        local pg = nil
+        pcall(function() pg = localPlayer:FindFirstChildOfClass("PlayerGui") end)
+        if pg == nil then
+            return nil
+        end
+        local gui = pg:FindFirstChild("DialogueGui")
+        if gui == nil then
+            return nil
+        end
+        local enabled = true
+        pcall(function() enabled = gui.Enabled ~= false end)
+        if not enabled then
+            return nil
+        end
+        local frame = gui:FindFirstChild("Frame")
+        if frame ~= nil then
+            local vis = true
+            pcall(function() vis = frame.Visible ~= false end)
+            if not vis then
+                return nil
+            end
+        end
+        return gui
+    end
+
+    local function clickButton(btn)
+        if btn == nil then
+            return false
+        end
+        if type(env.firesignal) == "function" then
+            local ok1 = pcall(env.firesignal, btn.MouseButton1Click)
+            local ok2 = pcall(env.firesignal, btn.Activated)
+            if ok1 or ok2 then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function advanceDialogue()
+        local gui = getDialogueGui()
+        if gui == nil then
+            return false
+        end
+        local frame = gui:FindFirstChild("Frame") or gui
+        local options = frame:FindFirstChild("Options")
+        if options ~= nil then
+            local candidates = {}
+            for _, child in options:GetChildren() do
+                local okB, isBtn = pcall(function() return child:IsA("GuiButton") end)
+                if okB and isBtn then
+                    local vis = true
+                    pcall(function() vis = child.Visible ~= false end)
+                    if vis then
+                        table.insert(candidates, child)
+                    end
+                end
+            end
+            table.sort(candidates, function(a, b) return a.Name < b.Name end)
+            -- Pick first non-negative option
+            for _, btn in candidates do
+                local tb = btn:FindFirstChild("TextButton") or btn
+                local txt = ""
+                pcall(function() txt = tb.Text or "" end)
+                if not isNegativeText(txt) then
+                    if clickButton(tb) or clickButton(btn) then
+                        return true
+                    end
+                end
+            end
+            -- Fallback: click first visible option (e.g. "Continue" / "Ok")
+            if candidates[1] ~= nil then
+                local tb = candidates[1]:FindFirstChild("TextButton") or candidates[1]
+                return clickButton(tb) or clickButton(candidates[1])
+            end
+        end
+        local clickContinue = frame:FindFirstChild("ClickContinue")
+        if clickContinue ~= nil then
+            return clickButton(clickContinue)
+        end
+        return false
+    end
+
+    local function confirmItemDialogue(npcName)
+        -- Advance visible DialogueGui if present
+        advanceDialogue()
+        -- Also fire YBA's standard EndDialogue remote for tools (Rokakaka, Mysterious Arrow, Lucky Arrow, Rib Cage)
+        local re = getRemoteEvent()
+        if re ~= nil then
+            pcall(function()
+                re:FireServer("EndDialogue", {
+                    NPC = npcName,
+                    Option = "Option1",
+                    Dialogue = "Dialogue2",
+                })
+            end)
+        end
+    end
+
+    local function findTool(name)
+        local low = string.lower(name)
+        local function search(container)
+            if container == nil then
+                return nil
+            end
+            local ok, children = pcall(function() return container:GetChildren() end)
+            if not ok or type(children) ~= "table" then
+                return nil
+            end
+            for _, c in children do
+                if c.ClassName == "Tool" and string.lower(c.Name) == low then
+                    return c
+                end
+            end
+            return nil
+        end
+        local ch = localPlayer.Character
+        local found = search(ch)
+        if found ~= nil then
+            return found
+        end
+        local bp = nil
+        pcall(function() bp = localPlayer:FindFirstChildOfClass("Backpack") end)
+        return search(bp)
+    end
+
+    local function useTool(name)
+        local tool = findTool(name)
+        if tool == nil then
+            return false
+        end
+        local ch = localPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if hum ~= nil and tool.Parent ~= ch then
+            pcall(function() hum:EquipTool(tool) end)
+        end
+        pcall(function() tool:Activate() end)
+        confirmItemDialogue(name)
+        return true
+    end
+
+    -- Server Hop using Roblox Public Servers API + visited history + queue_on_teleport
+    local function serverHop()
+        if state.hopping then
+            return
+        end
+        state.hopping = true
+        local function doHop()
+            local okHop, errHop = pcall(function()
+                local placeId = game.PlaceId
+                local jobId = game.JobId
+                local visited = {}
+                local recent = {}
+                local histFile = "calcite_yba_hops.txt"
+                if type(env.isfile) == "function" and type(env.readfile) == "function" then
+                    local okR, raw = pcall(function()
+                        return env.isfile(histFile) and env.readfile(histFile) or ""
+                    end)
+                    if okR and type(raw) == "string" then
+                        for line in string.gmatch(raw, "[^\r\n]+") do
+                            if line ~= "" and not visited[line] then
+                                visited[line] = true
+                                table.insert(recent, line)
+                            end
+                        end
+                    end
+                end
+                if type(jobId) == "string" and jobId ~= "" and not visited[jobId] then
+                    visited[jobId] = true
+                    table.insert(recent, jobId)
+                end
+                while #recent > 15 do
+                    table.remove(recent, 1)
+                end
+                if type(env.writefile) == "function" then
+                    pcall(env.writefile, histFile, table.concat(recent, "\n"))
+                end
+
+                if type(env.queueOnTeleport) == "function" then
+                    local hasLocal = false
+                    if type(env.isfile) == "function" then
+                        local okL, exists = pcall(env.isfile, "Calcite/Calcite.lua")
+                        hasLocal = okL and exists == true
+                    end
+                    local reloadCode = if hasLocal
+                        then 'loadstring(readfile("Calcite/Calcite.lua"))()'
+                        else 'loadstring(game:HttpGet("https://raw.githubusercontent.com/DSjlffff/Calcite/refs/heads/main/Calcite.lua"))()'
+                    pcall(env.queueOnTeleport, reloadCode)
+                end
+
+                local chosen = nil
+                local HttpService = nil
+                pcall(function() HttpService = game:GetService("HttpService") end)
+                if type(env.httpGet) == "function" and HttpService ~= nil then
+                    local cursor = nil
+                    local pool = {}
+                    for _ = 1, 3 do
+                        local url = "https://games.roblox.com/v1/games/" .. tostring(placeId)
+                            .. "/servers/Public?sortOrder=Asc&limit=100"
+                        if cursor ~= nil and cursor ~= "" then
+                            url = url .. "&cursor=" .. tostring(cursor)
+                        end
+                        local okGet, body = pcall(env.httpGet, url)
+                        if not okGet or type(body) ~= "string" then
+                            break
+                        end
+                        local okDec, decoded = pcall(function()
+                            return HttpService:JSONDecode(body)
+                        end)
+                        if not okDec or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+                            break
+                        end
+                        for _, srv in decoded.data do
+                            table.insert(pool, srv)
+                        end
+                        chosen = yba_roam.pickServer(pool, jobId, visited)
+                        if chosen ~= nil and not visited[chosen] then
+                            break
+                        end
+                        cursor = decoded.nextPageCursor
+                        if cursor == nil or cursor == "" then
+                            break
+                        end
+                    end
+                end
+
+                local TeleportService = game:GetService("TeleportService")
+                if chosen ~= nil then
+                    TeleportService:TeleportToPlaceInstance(placeId, chosen, localPlayer)
+                else
+                    TeleportService:Teleport(placeId, localPlayer)
+                end
+            end)
+            if not okHop then
+                warnFn("Calcite YBA server hop: " .. tostring(errHop))
+            end
+            state.hopping = false
+        end
+        if env.task ~= nil and type(env.task.spawn) == "function" then
+            env.task.spawn(doHop)
+        else
+            doHop()
+        end
+    end
+
+    -- Anti-AFK: prevents 20-min idle kick while any YBA automation is active
+    local function ensureAntiAfk()
+        if state.antiAfkConn ~= nil then
+            return
+        end
+        pcall(function()
+            if localPlayer.Idled == nil then
+                return
+            end
+            local vu = game:GetService("VirtualUser")
+            if vu == nil then
+                return
+            end
+            state.antiAfkConn = localPlayer.Idled:Connect(function()
+                pcall(function()
+                    vu:CaptureController()
+                    vu:ClickButton2(env.Vector2.new(0, 0))
+                end)
+            end)
+        end)
+    end
+
+    -- AutoFarm instance with pinning, prompt line-of-sight fix, fireproximityprompt retry & stack check
+    local farm = autofarm.new({
+        moveTo = function(x, y, z)
+            walker:goTo(x, y, z)
+        end,
+        arrived = function()
+            return walker:phase() == "arrived"
+        end,
+        stopMoving = function()
+            walker:stop()
+        end,
+        pin = function(x, y, z)
+            setRootCFrame(x, y, z)
+        end,
+        preparePrompt = function(prompt)
+            pcall(function()
+                if prompt.RequiresLineOfSight then
+                    prompt.RequiresLineOfSight = false
+                end
+            end)
+        end,
+        firePrompt = function(prompt)
+            if type(env.fireproximityprompt) == "function" then
+                pcall(env.fireproximityprompt, prompt)
+            end
+        end,
+        isFull = isItemFull,
+        holdBegin = function(prompt)
+            prompt:InputHoldBegin()
+        end,
+        holdEnd = function(prompt)
+            prompt:InputHoldEnd()
+        end,
+    })
+
+    -- Roam controller
+    local roam = yba_roam.new({
+        liveItems = function()
+            local spawnFolder = workspace:FindFirstChild("Item_Spawns")
+            local itemsFolder = spawnFolder and spawnFolder:FindFirstChild("Items")
+            if itemsFolder == nil then
+                return {}
+            end
+            local list = {}
+            for _, model in itemsFolder:GetChildren() do
+                local p = modelCenter(model)
+                if p ~= nil then
+                    table.insert(list, { x = p.X, y = p.Y, z = p.Z, name = model.Name })
+                end
+            end
+            return list
+        end,
+        raycastDown = function(tx, fromY, tz)
+            if roamParams == nil then
+                return nil
+            end
+            local character = localPlayer.Character
+            roamParams.FilterDescendantsInstances = character and { character } or {}
+            local ray = workspace:Raycast(env.Vector3.new(tx, fromY, tz), env.Vector3.new(0, -2000, 0), roamParams)
+            if ray == nil then
+                return nil
+            end
+            local hit = ray.Position
+            return hit.X, hit.Y, hit.Z
+        end,
+        isFull = isItemFull,
+        serverHop = serverHop,
+    })
+
+    -- Hook Workspace.Item_Spawns.Items lazily (works even when mode is switched manually to YBA)
+    local function ensureSpawnHistory()
+        local spawnFolder = workspace:FindFirstChild("Item_Spawns")
+        local itemsFolder = spawnFolder and spawnFolder:FindFirstChild("Items")
+        if itemsFolder == nil or itemsFolder == state.spawnHooked then
+            return
+        end
+        state.spawnHooked = itemsFolder
+        pcall(function()
+            for _, model in itemsFolder:GetChildren() do
+                local p = modelCenter(model)
+                if p ~= nil then
+                    roam:recordSpawn(p.X, p.Y, p.Z, env.clock())
+                end
+            end
+            if itemsFolder.ChildAdded ~= nil then
+                table.insert(state.connections, itemsFolder.ChildAdded:Connect(function(model)
+                    if env.task ~= nil and type(env.task.wait) == "function" then
+                        env.task.wait(0.1)
+                    end
+                    local p = modelCenter(model)
+                    if p ~= nil then
+                        roam:recordSpawn(p.X, p.Y, p.Z, env.clock())
+                    end
+                end))
+            end
+        end)
+    end
+
+    -- Rare item & Jesus spawn notifier
+    local function checkRareNotifiers(now, s, items)
+        if not (s.farm ~= nil and s.farm.notifyRare) then
+            return
+        end
+        if items ~= nil then
+            for _, entry in items.entries do
+                if entry.part ~= nil and not state.notifiedRare[entry.prompt] then
+                    if item_kinds.isRare(entry.name, entry.kind) then
+                        state.notifiedRare[entry.prompt] = true
+                        ui.notify("Calcite (YBA)", "Редкий предмет на карте: " .. tostring(entry.name))
+                    end
+                end
+            end
+        end
+        if now - state.lastJesusCheck >= 3.0 then
+            state.lastJesusCheck = now
+            local dialogues = workspace:FindFirstChild("Dialogues")
+            local hasJesus = false
+            if dialogues ~= nil then
+                for _, model in dialogues:GetChildren() do
+                    local sv = model:FindFirstChild("Dialogue")
+                    if sv ~= nil and sv.Value == "Jesus" then
+                        hasJesus = true
+                        break
+                    end
+                end
+            end
+            if hasJesus and not state.jesusNotified then
+                state.jesusNotified = true
+                ui.notify("Calcite (YBA)", "В мире заспавнился Jesus! (вкладка NPC -> Jesus)")
+            elseif not hasJesus then
+                state.jesusNotified = false
+            end
+        end
+    end
+
+    -- Auto Stand / Auto Shiny controller
+    local roller = yba_roller.new({
+        readState = function()
+            return yba_roller.readState(localPlayer, localPlayer.Character)
+        end,
+        hasItem = function(name)
+            return findTool(name) ~= nil
+        end,
+        useItem = useTool,
+        confirmDialogue = confirmItemDialogue,
+        learnSkill = function(skillName)
+            local rf = getRemoteFunction()
+            if rf == nil then
+                return false
+            end
+            local ok = pcall(function()
+                rf:InvokeServer("LearnSkill", {
+                    Skill = skillName,
+                    SkillTreeType = "Character",
+                })
+            end)
+            return ok
+        end,
+        summonStand = function()
+            local re = getRemoteEvent()
+            if re ~= nil then
+                pcall(function() re:FireServer("ToggleStand", "Toggle") end)
+            end
+        end,
+        notify = function(title, text)
+            ui.notify(title, text)
+        end,
+    })
+
+    -- Auto Storyline + Auto Prestige controller
+    local story = yba_story.new({
+        readState = function()
+            return yba_story.readState(localPlayer, localPlayer.Character)
+        end,
+        isDialogueOpen = function()
+            return getDialogueGui() ~= nil
+        end,
+        advanceDialogue = advanceDialogue,
+        callNpc = function(dialogueName)
+            return callNpc(dialogueName, nil, true)
+        end,
+        findMob = function(mobName)
+            local living = workspace:FindFirstChild("Living")
+            if living == nil then
+                return nil
+            end
+            local pNames = {}
+            pcall(function()
+                for _, pl in playersService:GetPlayers() do
+                    pNames[pl.Name] = true
+                end
+            end)
+            local model = yba_story.findMob(living, mobName, pNames)
+            if model == nil then
+                return nil
+            end
+            local root = model:FindFirstChild("HumanoidRootPart")
+            if root == nil then
+                return nil
+            end
+            local pos = root.Position
+            local look = root.CFrame and root.CFrame.LookVector or nil
+            return {
+                x = pos.X,
+                y = pos.Y,
+                z = pos.Z,
+                lookX = look and look.X or 0,
+                lookZ = look and look.Z or -1,
+                name = model.Name,
+            }
+        end,
+        moveTo = function(x, y, z, lx, ly, lz)
+            setRootCFrame(x, y, z, lx, ly, lz)
+        end,
+        summonStand = function()
+            local re = getRemoteEvent()
+            if re ~= nil then
+                pcall(function() re:FireServer("ToggleStand", "Toggle") end)
+            end
+        end,
+        attackM1 = function()
+            local re = getRemoteEvent()
+            if re ~= nil then
+                pcall(function() re:FireServer("Attack", "m1") end)
+            end
+        end,
+        useSkill = function(key)
+            local re = getRemoteEvent()
+            local kc = env.Enum and env.Enum.KeyCode and env.Enum.KeyCode[key] or nil
+            if re ~= nil and kc ~= nil then
+                pcall(function() re:FireServer("InputBegan", { Input = kc }) end)
+            elseif env.virtualInputManager ~= nil and kc ~= nil then
+                pcall(function()
+                    env.virtualInputManager:SendKeyEvent(true, kc, false, game)
+                    env.virtualInputManager:SendKeyEvent(false, kc, false, game)
+                end)
+            end
+        end,
+        notify = function(title, text)
+            ui.notify(title, text)
+        end,
+    })
+
+    local farmGuard = guard.new(function(now, s, items, haveLocal, localX, localY, localZ)
+        local dt = if state.lastWalk == nil then 1 / 60 else math.max(0, math.min(0.1, now - state.lastWalk))
+        if state.lastWalk == nil then
+            roam:noteTaken(farm.taken, now)
+        end
+        state.lastWalk = now
+
+        if type(s.farm.speed) == "number" and s.farm.speed > 0 then
+            walker.maxSpeed = s.farm.speed
+        end
+        walker:step(dt)
+
+        if haveLocal then
+            local target = farm:update(now, items.entries, s.farm.kinds, function(entry)
+                return items:position(entry)
+            end, localX, localY, localZ, {
+                itemNames = s.farm.itemNames,
+                checkStack = s.farm.checkStack,
+                prioritizeRare = s.farm.prioritizeRare,
+            })
+
+            roam:noteTaken(farm.taken, now)
+
+            if target == nil and walker:phase() ~= "going" then
+                local rx, ry, rz = roam:step(now, localX, localY, localZ, s.farm)
+                if rx ~= nil then
+                    walker:goTo(rx, ry, rz)
+                end
+            end
+        else
+            farm:stop()
+        end
+        ui.setTaken(farm.taken)
+    end, function(message)
+        pcall(function() farm:stop() end)
+        warnFn("Calcite: the auto farm stopped after an error\n" .. tostring(message))
+        ui.notify("Calcite", "Ошибка автофарма, он остановлен. Подробности в консоли. Чтобы включить снова, "
+            .. "переключи «Включить» на вкладке AutoFarm.")
+    end)
+
+    local rollerGuard = guard.new(function(now, s)
+        local statusText = roller:step(now, s.ybaStand)
+        local st = yba_roller.readState(localPlayer, localPlayer.Character)
+        if ui.setYbaStand ~= nil then
+            ui.setYbaStand(statusText, roller.rolled, st.pityPercent)
+        end
+    end, function(message)
+        pcall(function() roller:stop() end)
+        warnFn("Calcite: Auto Stand stopped after an error\n" .. tostring(message))
+        ui.notify("Calcite", "Ошибка Auto Stand, остановлен. Подробности в консоли.")
+    end)
+
+    local storyGuard = guard.new(function(now, s)
+        local statusText = story:step(now, {
+            autoStory = s.ybaStory.enabled,
+            autoPrestige = s.ybaStory.autoPrestige,
+            method = s.ybaStory.method,
+            distance = s.ybaStory.distance,
+            autoSkills = s.ybaStory.autoSkills,
+        })
+        if ui.setYbaStory ~= nil then
+            ui.setYbaStory(statusText)
+        end
+    end, function(message)
+        pcall(function() story:stop() end)
+        warnFn("Calcite: Auto Storyline stopped after an error\n" .. tostring(message))
+        ui.notify("Calcite", "Ошибка Auto Storyline, остановлен. Подробности в консоли.")
+    end)
+
+    local bridge = {
+        farm = farm,
+        roam = roam,
+        roller = roller,
+        story = story,
+    }
+
+    function bridge.callNpc(dialogueValue, modelName)
+        return callNpc(dialogueValue, modelName, false)
+    end
+
+    function bridge.onFarmEnabled()
+        farmGuard.reset()
+        roam:reset(env.clock())
+    end
+
+    function bridge.onStandEnabled()
+        rollerGuard.reset()
+        roller:reset()
+    end
+
+    function bridge.onStoryEnabled()
+        storyGuard.reset()
+        story:reset()
+    end
+
+    function bridge.serverHopNow()
+        serverHop()
+    end
+
+    function bridge.step(now, s, mode, itemsOn, items, haveLocal, localX, localY, localZ, flyActive)
+        if mode ~= "Yba" then
+            if farm.state ~= "idle" then
+                farm:stop()
+            end
+            if state.wasAutoNoclip and noclipper ~= nil and not (s.noclip ~= nil and s.noclip.enabled) then
+                noclipper:step(false)
+                state.wasAutoNoclip = false
+            end
+            return
+        end
+
+        ensureSpawnHistory()
+        checkRareNotifiers(now, s, itemsOn and items or nil)
+
+        local standOn = s.ybaStand ~= nil and s.ybaStand.enabled == true
+        local storyOn = s.ybaStory ~= nil and (s.ybaStory.enabled == true or s.ybaStory.autoPrestige == true)
+        local farmOn = s.farm ~= nil and s.farm.enabled == true and itemsOn
+
+        if farmOn or standOn or storyOn then
+            ensureAntiAfk()
+        end
+
+        -- Auto Stand / Auto Shiny runs independently of character movement (uses tools/remotes)
+        if standOn then
+            rollerGuard.run(now, s)
+        elseif roller.state ~= "idle" then
+            roller:stop()
+        end
+
+        -- Manual Fly pauses automated movement (AutoStory / AutoFarm) so they never fight over CFrame
+        local storyMoving = false
+        if storyOn and not flyActive then
+            storyGuard.run(now, s)
+            storyMoving = story.activeMode == "story" or story.activeMode == "grind"
+        elseif not storyOn and story.activeMode ~= "idle" then
+            story:stop()
+        end
+
+        -- AutoFarm yields while manual Fly or active AutoStory combat owns movement
+        if farmOn and not flyActive and not storyMoving then
+            farmGuard.run(now, s, items, haveLocal, localX, localY, localZ)
+        elseif farm.state ~= "idle" then
+            farm:stop()
+        end
+
+        -- Auto NoClip while YBA glider / combat / fly is moving the character
+        local wantAutoNoclip = (farmOn and not flyActive and not storyMoving)
+            or storyMoving
+            or (flyActive and s.fly ~= nil and s.fly.noclip == true)
+        if noclipper ~= nil and not (s.noclip ~= nil and s.noclip.enabled) then
+            if wantAutoNoclip then
+                noclipper:step(true)
+                state.wasAutoNoclip = true
+            elseif state.wasAutoNoclip then
+                noclipper:step(false)
+                state.wasAutoNoclip = false
+            end
+        end
+    end
+
+    function bridge.unload()
+        pcall(function() farm:stop() end)
+        pcall(function() roller:stop() end)
+        pcall(function() story:stop() end)
+        if state.wasAutoNoclip and noclipper ~= nil then
+            pcall(function() noclipper:step(false) end)
+            state.wasAutoNoclip = false
+        end
+        for _, conn in state.connections do
+            pcall(function() conn:Disconnect() end)
+        end
+        table.clear(state.connections)
+        if state.antiAfkConn ~= nil then
+            pcall(function() state.antiAfkConn:Disconnect() end)
+            state.antiAfkConn = nil
+        end
+        state.spawnHooked = nil
+    end
+
+    return bridge
+end
+
+return yba_bridge
+end
+
 __modules["yba_npcs"] = function(require)
 -- NPC диалоги YBA: список для меню (tools/yba_npc_list_probe.lua + Workspace.Dialogues).
 -- Каждая кнопка меню зовёт callNpc(dialogue) в main.lua: тот ищет модель с нужным Dialogue в
@@ -26909,6 +27964,1364 @@ return {
         { label = "Jesus (ивент)",      dialogue = "Jesus" },
     }},
 }
+end
+
+__modules["yba_roam"] = function(require)
+-- YBA roaming, spawn history, inventory stack limits and low-pop server selection.
+-- Extracted out of main.lua into a pure testable module; checked by tests/yba_roam_test.lua.
+local item_kinds = require("./item_kinds")
+local default_waypoints = require("./yba_waypoints")
+
+local yba_roam = {}
+
+yba_roam.roam_cooldown = 0.4
+yba_roam.recent_cooldown = 20        -- seconds a visited waypoint is avoided
+yba_roam.recent_max = 6
+yba_roam.memory_max = 8
+yba_roam.history_max = 150
+yba_roam.history_min_age = 60        -- seconds before a seen spawn point is revisited
+yba_roam.tries_per_pick = 8
+yba_roam.dry_grow_after = 20
+yba_roam.dry_grow_cap = 3.0
+yba_roam.arrived_radius = 30         -- studs: user waypoint closer than this is skipped
+yba_roam.max_live_streak = 2         -- after this many live-item hops in a row, visit a waypoint so roam never loops on 2 unwanted items
+yba_roam.hop_retry = 15              -- seconds between server hop attempts
+yba_roam.default_hop_after = 45      -- seconds dry before hopping servers
+
+local function trimLower(name)
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    return string.lower(string.match(name, "^%s*(.-)%s*$"))
+end
+
+-- Counts every Tool in Backpack and equipped Character by lower-case trimmed name.
+function yba_roam.countInventory(backpack, character)
+    local counts = {}
+    local function scan(container)
+        if container == nil then
+            return
+        end
+        local ok, children = pcall(function() return container:GetChildren() end)
+        if not ok or type(children) ~= "table" then
+            return
+        end
+        for _, child in children do
+            if child ~= nil and child.ClassName == "Tool" then
+                local low = trimLower(child.Name)
+                if low ~= nil then
+                    counts[low] = (counts[low] or 0) + 1
+                end
+            end
+        end
+    end
+    scan(backpack)
+    scan(character)
+    return counts
+end
+
+-- True when the player already holds at least the YBA stack cap for this item.
+function yba_roam.isFull(counts, name)
+    if type(counts) ~= "table" then
+        return false
+    end
+    local cap = item_kinds.capOf(name)
+    if cap == nil then
+        return false
+    end
+    local low = trimLower(name)
+    if low == nil then
+        return false
+    end
+    return (counts[low] or 0) >= cap
+end
+
+-- Picks the best public server from Roblox Games API response (prefers low-pop unvisited servers with free slots).
+function yba_roam.pickServer(servers, currentJobId, visited)
+    if type(servers) ~= "table" then
+        return nil
+    end
+
+    local function findBest(ignoreVisited)
+        local bestId, bestScore = nil, math.huge
+        for _, srv in servers do
+            if type(srv) ~= "table" then
+                continue
+            end
+            local id = srv.id
+            local playing = tonumber(srv.playing)
+            local maxP = tonumber(srv.maxPlayers)
+            if type(id) == "string" and id ~= "" and id ~= currentJobId
+                and playing ~= nil and maxP ~= nil and playing < maxP then
+                if ignoreVisited or visited == nil or not visited[id] then
+                    local score = if playing > 0 then playing else (maxP + 1)
+                    if score < bestScore then
+                        bestScore = score
+                        bestId = id
+                    end
+                end
+            end
+        end
+        return bestId
+    end
+
+    return findBest(false) or findBest(true)
+end
+
+local Roam = {}
+Roam.__index = Roam
+
+-- deps:
+--   waypoints               optional list of { x, y, z } (defaults to src/yba_waypoints.lua)
+--   liveItems() -> list     optional: returns { { x, y, z, name?, kind? }, ... }
+--   raycastDown(tx, fy, tz) optional: returns hitX, hitY, hitZ or nil
+--   isFull(name) -> bool    optional: skips full-stack items during live-item roaming
+--   serverHop()             optional: called when dry timer exceeds hopAfter and hopWhenEmpty is on
+--   random() -> [0,1)       optional: math.random by default (injectable for deterministic tests)
+function yba_roam.new(deps)
+    deps = deps or {}
+    return setmetatable({
+        deps = deps,
+        waypoints = deps.waypoints or default_waypoints,
+        roamMemory = {},
+        recentWaypoints = {},
+        spawnHistory = {},
+        waypointIdx = 0,
+        liveStreak = 0,
+        lastRoam = -math.huge,
+        lastTakenAt = nil,
+        lastTakenCount = 0,
+        lastHopTry = -math.huge,
+    }, Roam)
+end
+
+function Roam:reset(now)
+    self.lastTakenAt = now
+    self.liveStreak = 0
+    table.clear(self.roamMemory)
+    table.clear(self.recentWaypoints)
+end
+
+function Roam:recordSpawn(x, y, z, at)
+    if type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+        return
+    end
+    -- avoid duplicating a point right on top of an existing history entry
+    for _, p in self.spawnHistory do
+        local dx, dz = p.x - x, p.z - z
+        if dx * dx + dz * dz < 16 then
+            p.at = at
+            p.x, p.y, p.z = x, y, z
+            return
+        end
+    end
+    table.insert(self.spawnHistory, { x = x, y = y, z = z, at = at })
+    while #self.spawnHistory > yba_roam.history_max do
+        table.remove(self.spawnHistory, 1)
+    end
+end
+
+function Roam:noteTaken(takenCount, now)
+    if self.lastTakenAt == nil then
+        self.lastTakenAt = now
+        self.lastTakenCount = takenCount
+        return
+    end
+    if takenCount ~= self.lastTakenCount then
+        self.lastTakenCount = takenCount
+        self.lastTakenAt = now
+        self.liveStreak = 0
+        table.clear(self.roamMemory)
+    end
+end
+
+function Roam:drySeconds(now)
+    if self.lastTakenAt == nil then
+        return 0
+    end
+    return math.max(0, now - self.lastTakenAt)
+end
+
+local function remember(self, x, y, z, at)
+    table.insert(self.roamMemory, 1, { x = x, y = y, z = z, at = at })
+    while #self.roamMemory > yba_roam.memory_max do
+        table.remove(self.roamMemory)
+    end
+end
+
+local function noteWaypoint(self, x, y, z, at)
+    table.insert(self.recentWaypoints, 1, { x = x, y = y, z = z, at = at })
+    while #self.recentWaypoints > yba_roam.recent_max do
+        table.remove(self.recentWaypoints)
+    end
+end
+
+local function isRecentWaypoint(self, x, z, now)
+    for _, p in self.recentWaypoints do
+        if now - p.at < yba_roam.recent_cooldown then
+            local dx, dz = x - p.x, z - p.z
+            if dx * dx + dz * dz < 25 * 25 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function pickLiveItem(self, cx, cy, cz, now, opts)
+    if self.deps.liveItems == nil then
+        return nil, nil, nil
+    end
+    local items = self.deps.liveItems()
+    if type(items) ~= "table" or #items == 0 then
+        return nil, nil, nil
+    end
+    local checkStack = opts ~= nil and opts.checkStack == true and self.deps.isFull ~= nil
+    local best, bestD2 = nil, math.huge
+    for _, item in items do
+        if item == nil or type(item.x) ~= "number" then
+            continue
+        end
+        if isRecentWaypoint(self, item.x, item.z, now) then
+            continue
+        end
+        if checkStack and type(item.name) == "string" and item.name ~= "" and self.deps.isFull(item.name) then
+            continue
+        end
+        local dx, dy, dz = item.x - cx, item.y - cy, item.z - cz
+        local d2 = dx * dx + dy * dy + dz * dz
+        if d2 < bestD2 then
+            bestD2 = d2
+            best = item
+        end
+    end
+    if best == nil then
+        return nil, nil, nil
+    end
+    return best.x, best.y + 2.5, best.z
+end
+
+local function pickUserWaypoint(self, cx, cz)
+    local wps = self.waypoints
+    local n = type(wps) == "table" and #wps or 0
+    if n == 0 then
+        return nil, nil, nil
+    end
+    local r2 = yba_roam.arrived_radius * yba_roam.arrived_radius
+    for _ = 1, n do
+        self.waypointIdx = (self.waypointIdx % n) + 1
+        local p = wps[self.waypointIdx]
+        local dx, dz = p.x - cx, p.z - cz
+        if dx * dx + dz * dz > r2 then
+            return p.x, p.y + 2.5, p.z
+        end
+    end
+    local p = wps[self.waypointIdx]
+    return p.x, p.y + 2.5, p.z
+end
+
+local function pickHistoryPoint(self, cx, cz, now)
+    local best, bestScore = nil, -math.huge
+    for _, p in self.spawnHistory do
+        if now - p.at >= yba_roam.history_min_age and not isRecentWaypoint(self, p.x, p.z, now) then
+            local dx, dz = p.x - cx, p.z - cz
+            local d2 = dx * dx + dz * dz
+            local score = -d2
+            if d2 < 900 then
+                score -= 10000
+            end
+            if score > bestScore then
+                bestScore = score
+                best = p
+            end
+        end
+    end
+    if best == nil then
+        return nil, nil, nil
+    end
+    return best.x, best.y + 2.5, best.z
+end
+
+local function pickRandomPoint(self, cx, cy, cz, baseRadius, now)
+    if self.deps.raycastDown == nil then
+        return nil, nil, nil
+    end
+    local rand = self.deps.random or math.random
+    local dry = self:drySeconds(now)
+    local factor = 1
+    if dry > yba_roam.dry_grow_after then
+        factor = 1 + math.min(yba_roam.dry_grow_cap - 1, (dry - yba_roam.dry_grow_after) / 15)
+    end
+    local radius = (baseRadius or 350) * factor
+
+    local best, bestScore = nil, -math.huge
+    for _ = 1, yba_roam.tries_per_pick do
+        local angle = rand() * math.pi * 2
+        local r = radius * (0.5 + rand() * 0.5)
+        local tx = cx + math.cos(angle) * r
+        local tz = cz + math.sin(angle) * r
+
+        local hx, hy, hz = self.deps.raycastDown(tx, cy + 500, tz)
+        if hx == nil then
+            continue
+        end
+
+        local score = r
+        for _, past in self.roamMemory do
+            local dx, dz = hx - past.x, hz - past.z
+            local d2 = dx * dx + dz * dz
+            if d2 < radius * radius then
+                score -= (radius - math.sqrt(d2)) * 0.6
+            end
+        end
+        local ownDx, ownDz = hx - cx, hz - cz
+        local ownD = math.sqrt(ownDx * ownDx + ownDz * ownDz)
+        if ownD < radius * 0.3 then
+            score -= (radius * 0.3 - ownD) * 1.5
+        end
+
+        if score > bestScore then
+            bestScore = score
+            best = { x = hx, y = hy + 5, z = hz }
+        end
+    end
+
+    if best == nil then
+        return nil, nil, nil
+    end
+    return best.x, best.y, best.z
+end
+
+-- Decides the next roam goal (or triggers server hop when dry for too long).
+-- opts: { roam = bool, roamRadius = number, checkStack = bool, hopWhenEmpty = bool, hopAfter = number }
+-- Returns rx, ry, rz, source ("live" | "user" | "history" | "random" | "hop" | nil)
+function Roam:step(now, cx, cy, cz, opts)
+    if self.lastTakenAt == nil then
+        self.lastTakenAt = now
+    end
+
+    opts = opts or {}
+    if opts.hopWhenEmpty and self.deps.serverHop ~= nil then
+        local hopAfter = opts.hopAfter or yba_roam.default_hop_after
+        if self:drySeconds(now) >= hopAfter and now - self.lastHopTry >= yba_roam.hop_retry then
+            self.lastHopTry = now
+            self.deps.serverHop()
+            return nil, nil, nil, "hop"
+        end
+    end
+
+    if not opts.roam or now - self.lastRoam < yba_roam.roam_cooldown then
+        return nil, nil, nil, nil
+    end
+
+    local rx, ry, rz, source = nil, nil, nil, nil
+
+    -- Cap consecutive live-item hops so roam does not ping-pong between two unwanted items forever
+    if self.liveStreak < yba_roam.max_live_streak then
+        rx, ry, rz = pickLiveItem(self, cx, cy, cz, now, opts)
+        if rx ~= nil then
+            source = "live"
+            self.liveStreak += 1
+        end
+    end
+
+    if rx == nil then
+        rx, ry, rz = pickUserWaypoint(self, cx, cz)
+        if rx ~= nil then
+            source = "user"
+            self.liveStreak = 0
+        end
+    end
+
+    if rx == nil then
+        rx, ry, rz = pickHistoryPoint(self, cx, cz, now)
+        if rx ~= nil then
+            source = "history"
+            self.liveStreak = 0
+        end
+    end
+
+    if rx == nil then
+        rx, ry, rz = pickRandomPoint(self, cx, cy, cz, opts.roamRadius, now)
+        if rx ~= nil then
+            source = "random"
+            self.liveStreak = 0
+        end
+    end
+
+    if rx == nil then
+        return nil, nil, nil, nil
+    end
+
+    noteWaypoint(self, rx, ry, rz, now)
+    if source == "random" then
+        remember(self, rx, ry, rz, now)
+    end
+    self.lastRoam = now
+    return rx, ry, rz, source
+end
+
+return yba_roam
+end
+
+__modules["yba_roller"] = function(require)
+-- YBA Auto Stand & Auto Shiny roller: safely cycles Rokakaka -> Worthiness -> Arrow/Rib Cage
+-- until a target Stand or any Shiny/Skin is obtained (or Pity threshold is reached).
+-- Pure logic over injected deps; checked by tests/yba_roller_test.lua.
+local yba_roller = {}
+
+yba_roller.step_delay = 0.35
+yba_roller.summon_wait = 1.6      -- seconds to wait for StandMorph after summoning to inspect skin
+yba_roller.roka_timeout = 9.0     -- seconds to wait for character reset / stand clear after eating Rokakaka
+yba_roller.roll_timeout = 9.0     -- seconds to wait for new stand after using Arrow / Rib Cage
+yba_roller.dialogue_retry = 1.2   -- seconds before re-sending dialogue confirmation
+
+yba_roller.items = {
+    "Mysterious Arrow",
+    "Lucky Arrow",
+    "Rib Cage of The Saint's Corpse",
+}
+
+-- All stands obtainable from Mysterious/Lucky Arrow and Rib Cage
+yba_roller.stands = {
+    "Star Platinum",
+    "The World",
+    "King Crimson",
+    "Gold Experience",
+    "Killer Queen",
+    "Whitesnake",
+    "Crazy Diamond",
+    "Silver Chariot",
+    "Sticky Fingers",
+    "Stone Free",
+    "Soft & Wet",
+    "Anubis",
+    "Aerosmith",
+    "Beach Boy",
+    "Cream",
+    "Hermit Purple",
+    "Hierophant Green",
+    "Magician's Red",
+    "Mr. President",
+    "Purple Haze",
+    "Red Hot Chili Pepper",
+    "Six Pistols",
+    "The Hand",
+    "White Album",
+    "Tusk ACT 1",
+    "D4C",
+    "The World Alternate Universe",
+    "Scary Monsters",
+}
+
+local ARROW_SKILLS = { "Vitality I", "Worthiness I", "Worthiness II" }
+local RIB_SKILLS = { "Vitality I", "Worthiness I", "Worthiness II", "Worthiness III", "Worthiness IV", "Worthiness V" }
+
+-- Skills required in the Character tree for the selected roll item
+function yba_roller.requiredSkills(itemName)
+    if itemName == "Rib Cage of The Saint's Corpse" then
+        return RIB_SKILLS
+    end
+    return ARROW_SKILLS
+end
+
+-- YBA pity percentage: base 1.0% + 0.04% per PityCount
+function yba_roller.pityPercent(pityCount)
+    local n = tonumber(pityCount) or 0
+    if n < 0 then
+        n = 0
+    end
+    return 1 + n * 0.04
+end
+
+local function readChildValue(parent, name)
+    if parent == nil then
+        return nil
+    end
+    local ok, child = pcall(function() return parent:FindFirstChild(name) end)
+    if not ok or child == nil then
+        return nil
+    end
+    local okV, v = pcall(function() return child.Value end)
+    return if okV then v else nil
+end
+
+local function readAttr(obj, name)
+    if obj == nil then
+        return nil
+    end
+    local ok, v = pcall(function() return obj:GetAttribute(name) end)
+    return if ok then v else nil
+end
+
+local function validSkinString(v, stand)
+    if type(v) ~= "string" then
+        return nil
+    end
+    local trimmed = string.match(v, "^%s*(.-)%s*$")
+    if trimmed == "" or trimmed == "None" or trimmed == "Default" or trimmed == stand then
+        return nil
+    end
+    return trimmed
+end
+
+-- Reads stand, skin/shiny status, pity and StandMorph presence from Player + Character.
+function yba_roller.readState(player, character)
+    local stats = nil
+    if player ~= nil then
+        local ok, f = pcall(function() return player:FindFirstChild("PlayerStats") end)
+        if ok then
+            stats = f
+        end
+    end
+
+    local rawStand = readChildValue(stats, "Stand")
+    local stand = ""
+    if type(rawStand) == "string" and rawStand ~= "" and rawStand ~= "None" then
+        stand = rawStand
+    end
+
+    local pityCount = tonumber(readChildValue(stats, "PityCount"))
+        or tonumber(readChildValue(stats, "Pity"))
+        or tonumber(readAttr(player, "PityCount"))
+        or tonumber(readAttr(player, "Pity"))
+        or 0
+
+    local level = tonumber(readChildValue(stats, "Level")) or 0
+    local prestige = tonumber(readChildValue(stats, "Prestige")) or 0
+
+    -- Check skin/shiny across PlayerStats, Player attributes, Character attributes and StandMorph
+    local skin = validSkinString(readChildValue(stats, "StandSkin"), stand)
+        or validSkinString(readAttr(stats, "StandSkin"), stand)
+        or validSkinString(readAttr(stats, "Skin"), stand)
+        or validSkinString(readAttr(player, "StandSkin"), stand)
+        or validSkinString(readAttr(player, "Skin"), stand)
+        or validSkinString(readAttr(character, "StandSkin"), stand)
+        or validSkinString(readAttr(character, "Skin"), stand)
+
+    local shinyFlag = readChildValue(stats, "Shiny") == true
+        or readAttr(player, "Shiny") == true
+        or readAttr(character, "Shiny") == true
+
+    local morph = nil
+    if character ~= nil then
+        local ok, m = pcall(function() return character:FindFirstChild("StandMorph") end)
+        if ok then
+            morph = m
+        end
+    end
+
+    if morph ~= nil then
+        skin = skin
+            or validSkinString(readChildValue(morph, "StandSkin"), stand)
+            or validSkinString(readAttr(morph, "StandSkin"), stand)
+            or validSkinString(readAttr(morph, "Skin"), stand)
+        if readChildValue(morph, "Shiny") == true or readAttr(morph, "Shiny") == true then
+            shinyFlag = true
+        end
+    end
+
+    local isShiny = stand ~= "" and (skin ~= nil or shinyFlag)
+    return {
+        stand = stand,
+        skin = skin or "",
+        isShiny = isShiny,
+        pityCount = pityCount,
+        pityPercent = yba_roller.pityPercent(pityCount),
+        level = level,
+        prestige = prestige,
+        morphPresent = morph ~= nil,
+        alive = character ~= nil,
+    }
+end
+
+-- Decides whether the current stand should be kept based on target whitelist and stopOnShiny.
+function yba_roller.shouldKeep(stand, isShiny, opts)
+    if stand == "" or stand == "None" then
+        return false
+    end
+    if opts == nil then
+        return false
+    end
+    if opts.stopOnShiny and isShiny then
+        return true
+    end
+    local targets = opts.targetStands
+    if type(targets) == "table" and targets[stand] == true then
+        return true
+    end
+    return false
+end
+
+local Roller = {}
+Roller.__index = Roller
+
+-- deps:
+--   readState() -> state table (see yba_roller.readState)
+--   hasItem(name) -> boolean
+--   useItem(name) -> boolean         equips & activates tool and confirms its EndDialogue
+--   confirmDialogue(npcName)         optional: retries EndDialogue / DialogueGui Option1
+--   learnSkill(skillName) -> bool    Character skill tree upgrade (Worthiness/Vitality)
+--   summonStand()                    toggles stand summon so StandMorph spawns for skin check
+--   notify(title, text)              optional
+function yba_roller.new(deps)
+    return setmetatable({
+        deps = deps,
+        state = "idle",         -- "idle" | "summon_check" | "eating_roka" | "worthiness" | "using_item" | "waiting_stand" | "paused" | "done"
+        since = 0,
+        lastAction = -math.huge,
+        lastDialogue = -math.huge,
+        skillIdx = 1,
+        skinChecked = false,
+        lastStand = nil,
+        rolled = 0,
+        status = "Ожидание",
+        pauseReason = nil,
+        notifiedDone = false,
+    }, Roller)
+end
+
+function Roller:reset()
+    self.state = "idle"
+    self.since = 0
+    self.skillIdx = 1
+    self.skinChecked = false
+    self.lastStand = nil
+    self.pauseReason = nil
+    self.notifiedDone = false
+    self.status = "Ожидание"
+end
+
+function Roller:stop()
+    self:reset()
+end
+
+local function notifyOnce(self, text)
+    if self.deps.notify ~= nil then
+        self.deps.notify("Calcite", text)
+    end
+end
+
+-- One tick of the Auto Stand / Auto Shiny state machine.
+-- opts: { useItem = string, targetStands = { [stand]=true }, stopOnShiny = bool, stopAtPity = number }
+-- Returns current status string.
+function Roller:step(now, opts)
+    opts = opts or {}
+    if self.state == "done" then
+        return self.status
+    end
+
+    local st = self.deps.readState()
+    if st == nil or not st.alive then
+        self.status = "Ждём персонажа..."
+        return self.status
+    end
+
+    local useItem = opts.useItem or "Mysterious Arrow"
+    local stand = st.stand or ""
+
+    -- Track stand transitions so skin is re-verified whenever a new stand appears
+    if stand ~= self.lastStand then
+        self.lastStand = stand
+        if stand ~= "" then
+            self.skinChecked = false
+        end
+    end
+
+    -- State: verifying skin via StandMorph before eating Rokakaka
+    if self.state == "summon_check" then
+        if stand == "" then
+            self.state = "idle"
+            return self.status
+        end
+        if st.isShiny or st.morphPresent or (now - self.since >= yba_roller.summon_wait) then
+            self.skinChecked = true
+            self.state = "idle"
+        else
+            self.status = "Проверка скина: " .. stand
+            return self.status
+        end
+    end
+
+    -- State: waiting for Rokakaka to clear current stand
+    if self.state == "eating_roka" then
+        if stand == "" then
+            self.state = "idle"
+            self.since = now
+            self.status = "Стенд сброшен"
+            return self.status
+        end
+        if now - self.lastDialogue >= yba_roller.dialogue_retry and self.deps.confirmDialogue ~= nil then
+            self.lastDialogue = now
+            self.deps.confirmDialogue("Rokakaka")
+        end
+        if now - self.since >= yba_roller.roka_timeout then
+            self.state = "idle"
+        else
+            self.status = "Сброс стенда (Rokakaka)..."
+            return self.status
+        end
+    end
+
+    -- State: upgrading Vitality / Worthiness sequentially
+    if self.state == "worthiness" then
+        if stand ~= "" then
+            self.state = "idle"
+            return self.status
+        end
+        local skills = yba_roller.requiredSkills(useItem)
+        if self.skillIdx > #skills then
+            self.state = "using_item"
+            self.since = now
+            return self.status
+        end
+        if now - self.lastAction < yba_roller.step_delay then
+            return self.status
+        end
+        local skillName = skills[self.skillIdx]
+        self.lastAction = now
+        self.status = "Прокачка: " .. skillName
+        if self.deps.learnSkill ~= nil then
+            pcall(self.deps.learnSkill, skillName)
+        end
+        self.skillIdx += 1
+        return self.status
+    end
+
+    -- State: equipping and using Arrow / Lucky Arrow / Rib Cage
+    if self.state == "using_item" then
+        if stand ~= "" then
+            self.state = "idle"
+            return self.status
+        end
+        if now - self.lastAction < yba_roller.step_delay then
+            return self.status
+        end
+        if not self.deps.hasItem(useItem) then
+            self.state = "paused"
+            self.pauseReason = "no_roll_item"
+            self.status = "Нет " .. useItem
+            notifyOnce(self, "Auto Stand: нет " .. useItem .. " в инвентаре (жду появления)")
+            return self.status
+        end
+        self.lastAction = now
+        self.lastDialogue = now
+        self.since = now
+        self.status = "Использую " .. useItem .. "..."
+        self.deps.useItem(useItem)
+        self.state = "waiting_stand"
+        return self.status
+    end
+
+    -- State: waiting for new stand after using Arrow / Rib
+    if self.state == "waiting_stand" then
+        if stand ~= "" then
+            self.rolled += 1
+            self.skinChecked = false
+            self.state = "idle"
+            self.since = now
+        else
+            if now - self.lastDialogue >= yba_roller.dialogue_retry and self.deps.confirmDialogue ~= nil then
+                self.lastDialogue = now
+                self.deps.confirmDialogue(useItem)
+            end
+            if now - self.since >= yba_roller.roll_timeout then
+                self.state = "idle"
+            else
+                self.status = "Ждём стенд..."
+                return self.status
+            end
+        end
+    end
+
+    -- State: paused because an item ran out (auto-resumes once item appears in Backpack)
+    if self.state == "paused" then
+        if self.pauseReason == "no_roka" and (stand == "" or self.deps.hasItem("Rokakaka")) then
+            self.pauseReason = nil
+            self.state = "idle"
+        elseif self.pauseReason == "no_roll_item" and (stand ~= "" or self.deps.hasItem(useItem)) then
+            self.pauseReason = nil
+            self.state = "idle"
+        else
+            return self.status
+        end
+    end
+
+    -- State: idle decision
+    if stand ~= "" then
+        -- Always check Shiny before deciding to roka
+        if opts.stopOnShiny and not st.isShiny and not self.skinChecked and not st.morphPresent then
+            if self.deps.summonStand ~= nil then
+                self.deps.summonStand()
+            end
+            self.state = "summon_check"
+            self.since = now
+            self.status = "Проверка скина: " .. stand
+            return self.status
+        end
+
+        if yba_roller.shouldKeep(stand, st.isShiny, opts) then
+            self.state = "done"
+            local tag = if st.isShiny then (stand .. " [SHINY" .. (if st.skin ~= "" then ": " .. st.skin else "") .. "]") else stand
+            self.status = "Готово: " .. tag
+            if not self.notifiedDone then
+                self.notifiedDone = true
+                notifyOnce(self, "Auto Stand: получен " .. tag .. " (круток: " .. tostring(self.rolled) .. ")")
+            end
+            return self.status
+        end
+
+        local stopPity = tonumber(opts.stopAtPity) or 0
+        if stopPity > 0 and st.pityPercent >= stopPity then
+            self.state = "done"
+            self.status = string.format("Стоп по Pity: %.2f%%", st.pityPercent)
+            if not self.notifiedDone then
+                self.notifiedDone = true
+                notifyOnce(self, string.format("Auto Stand: достигнут Pity %.2f%% (%d)", st.pityPercent, st.pityCount))
+            end
+            return self.status
+        end
+
+        if now - self.lastAction < yba_roller.step_delay then
+            return self.status
+        end
+
+        if not self.deps.hasItem("Rokakaka") then
+            self.state = "paused"
+            self.pauseReason = "no_roka"
+            self.status = "Нет Rokakaka"
+            notifyOnce(self, "Auto Stand: закончились Rokakaka (жду появления)")
+            return self.status
+        end
+
+        self.lastAction = now
+        self.lastDialogue = now
+        self.since = now
+        self.status = "Сброс " .. stand .. " (Rokakaka)..."
+        self.deps.useItem("Rokakaka")
+        self.state = "eating_roka"
+        return self.status
+    end
+
+    -- Standless: upgrade worthiness then use Arrow / Rib Cage
+    local stopPity = tonumber(opts.stopAtPity) or 0
+    if stopPity > 0 and st.pityPercent >= stopPity then
+        self.state = "done"
+        self.status = string.format("Стоп по Pity: %.2f%%", st.pityPercent)
+        if not self.notifiedDone then
+            self.notifiedDone = true
+            notifyOnce(self, string.format("Auto Stand: достигнут Pity %.2f%%", st.pityPercent))
+        end
+        return self.status
+    end
+
+    if not self.deps.hasItem(useItem) then
+        self.state = "paused"
+        self.pauseReason = "no_roll_item"
+        self.status = "Нет " .. useItem
+        notifyOnce(self, "Auto Stand: нет " .. useItem .. " в инвентаре (жду появления)")
+        return self.status
+    end
+
+    self.skillIdx = 1
+    self.state = "worthiness"
+    self.since = now
+    self.status = "Подготовка Worthiness..."
+    return self.status
+end
+
+return yba_roller
+end
+
+__modules["yba_story"] = function(require)
+-- YBA Auto Storyline (#1..#14) + Level Farm + Auto Prestige (0 -> 3).
+-- Reads PlayerStats (Quest, QuestProgress, QuestMaxProgress, Level, Prestige, Cash, Stand),
+-- advances Workspace.Dialogues NPCs via fireproximityprompt + DialogueGui, and fights mobs in Workspace.Living.
+-- Pure logic over injected deps; checked by tests/yba_story_test.lua.
+local yba_story = {}
+
+yba_story.max_prestige = 3
+yba_story.prestige_cash = 5000
+yba_story.talk_retry = 1.4
+yba_story.dialogue_step = 0.25
+yba_story.m1_cooldown = 0.18
+yba_story.skill_cooldown = 0.45
+yba_story.summon_retry = 2.5
+yba_story.max_talk_tries = 2
+
+-- Ordered YBA Storyline steps (#1..#14), matching Workspace.Dialogues Dialogue StringValues in yba_npcs.lua
+yba_story.chain = {
+    { index = 1,  dialogue = "Storyline #1",  npc = "Giorno",     minLevel = 1,  mob = "Security Guard",  label = "#1 Giorno (Security Guards)" },
+    { index = 2,  dialogue = "Storyline #2",  npc = "Koichi",     minLevel = 1,  mob = nil,               label = "#2 Koichi" },
+    { index = 3,  dialogue = "Storyline #3",  npc = "Giorno",     minLevel = 1,  mob = "Leaky Eye Luca",  label = "#3 Giorno (Leaky Eye Luca)" },
+    { index = 4,  dialogue = "Storyline #4",  npc = "Bucciarati", minLevel = 1,  mob = "Bucciarati",      label = "#4 Bucciarati (Boss)" },
+    { index = 5,  dialogue = "Storyline #5",  npc = "Giorno",     minLevel = 1,  mob = nil,               label = "#5 Giorno" },
+    { index = 6,  dialogue = "Storyline #6",  npc = "Fugo",       minLevel = 5,  mob = "Corrupt Police",  label = "#6 Fugo (Corrupt Police)" },
+    { index = 7,  dialogue = "Storyline #7",  npc = "Mista",      minLevel = 10, mob = "Alpha Thug",      label = "#7 Mista (Alpha Thugs)" },
+    { index = 8,  dialogue = "Storyline #8",  npc = "Narancia",   minLevel = 12, mob = "Zombie Henchman", label = "#8 Narancia (Zombies)" },
+    { index = 9,  dialogue = "Storyline #9",  npc = "Abbacchio",  minLevel = 15, mob = "Vampire",         label = "#9 Abbacchio (Vampires)" },
+    { index = 10, dialogue = "Storyline #10", npc = "Bucciarati", minLevel = 15, mob = "Pesci",           label = "#10 Bucciarati (Pesci)" },
+    { index = 11, dialogue = "Storyline #11", npc = "Trish",      minLevel = 20, mob = "Ghiaccio",        label = "#11 Trish (Ghiaccio)" },
+    { index = 12, dialogue = "Storyline #12", npc = "Mista",      minLevel = 25, mob = nil,               label = "#12 Mista" },
+    { index = 13, dialogue = "Storyline #13", npc = "Bucciarati", minLevel = 25, mob = "Diavolo",         label = "#13 Bucciarati (Diavolo)" },
+    { index = 14, dialogue = "Storyline #14", npc = "Giorno",     minLevel = 30, mob = nil,               label = "#14 Giorno (Финал)" },
+}
+
+-- Repeatable grind quests used when level-gated or leveling up to Prestige
+yba_story.levelQuests = {
+    { minLevel = 35, dialogue = "DIO",                  mob = "DIO",             label = "Фарм уровня: DIO" },
+    { minLevel = 30, dialogue = "Doppio",               mob = "Diavolo",         label = "Фарм уровня: Doppio/Diavolo" },
+    { minLevel = 20, dialogue = "Dracula",              mob = "Vampire",         label = "Фарм уровня: Vampire" },
+    { minLevel = 15, dialogue = "Homeless Man Jill",    mob = "Zombie Henchman", label = "Фарм уровня: Zombies" },
+    { minLevel = 10, dialogue = "Deputy Bertrude",      mob = "Corrupt Police",  label = "Фарм уровня: Corrupt Police" },
+    { minLevel = 1,  dialogue = "Officer Sam",          mob = "Thug",            label = "Фарм уровня: Thugs" },
+}
+
+-- Default skill key order for stand combat
+yba_story.skillKeys = { "E", "R", "T", "Y", "G", "Z", "X", "C" }
+
+-- Level & cash needed for the next Prestige; returns nil when already Prestige 3 (max)
+function yba_story.prestigeRequirement(prestige)
+    local p = tonumber(prestige) or 0
+    if p >= yba_story.max_prestige then
+        return nil, nil
+    end
+    local reqLevel = 35 + p * 5
+    return reqLevel, yba_story.prestige_cash
+end
+
+-- Best repeatable quest/mob for leveling up at the given level
+function yba_story.grindForLevel(level)
+    local lv = tonumber(level) or 1
+    for _, q in yba_story.levelQuests do
+        if lv >= q.minLevel then
+            return q
+        end
+    end
+    return yba_story.levelQuests[#yba_story.levelQuests]
+end
+
+local COMBAT_PATTERNS = {
+    { needle = "security guard",  mob = "Security Guard" },
+    { needle = "leaky eye luca",  mob = "Leaky Eye Luca" },
+    { needle = "luca",            mob = "Leaky Eye Luca" },
+    { needle = "bucciarati",      mob = "Bucciarati" },
+    { needle = "corrupt police",  mob = "Corrupt Police" },
+    { needle = "alpha thug",      mob = "Alpha Thug" },
+    { needle = "zombie",          mob = "Zombie Henchman" },
+    { needle = "vampire",         mob = "Vampire" },
+    { needle = "pesci",           mob = "Pesci" },
+    { needle = "ghiaccio",        mob = "Ghiaccio" },
+    { needle = "diavolo",         mob = "Diavolo" },
+    { needle = "heaven ascension", mob = "Heaven Ascension DIO" },
+    { needle = "dio",             mob = "DIO" },
+    { needle = "jotaro",          mob = "Jotaro" },
+    { needle = "thug",            mob = "Thug" },
+}
+
+local TALK_PATTERNS = {
+    { needle = "prestige",    dialogue = "Prestige Master" },
+    { needle = "koichi",      dialogue = "Storyline #2" },
+    { needle = "fugo",        dialogue = "Storyline #6" },
+    { needle = "narancia",    dialogue = "Storyline #8" },
+    { needle = "abbacchio",   dialogue = "Storyline #9" },
+    { needle = "trish",       dialogue = "Storyline #11" },
+    { needle = "mista",       dialogue = "Storyline #7" },
+    { needle = "bucciarati",  dialogue = "Storyline #4" },
+    { needle = "giorno",      dialogue = "Storyline #1" },
+}
+
+-- Parses YBA PlayerStats.Quest string into { kind = "none"|"combat"|"talk", mob?, dialogue?, raw }
+function yba_story.parseQuest(questText)
+    if type(questText) ~= "string" then
+        return { kind = "none", raw = "" }
+    end
+    local trimmed = string.match(questText, "^%s*(.-)%s*$")
+    if trimmed == "" or trimmed == "None" then
+        return { kind = "none", raw = "" }
+    end
+
+    local low = string.lower(trimmed)
+    local isTalk = string.find(low, "talk", 1, true) ~= nil
+        or string.find(low, "speak", 1, true) ~= nil
+        or string.find(low, "return", 1, true) ~= nil
+        or string.find(low, "find", 1, true) ~= nil
+        or string.find(low, "meet", 1, true) ~= nil
+
+    if isTalk then
+        for _, rule in TALK_PATTERNS do
+            if string.find(low, rule.needle, 1, true) ~= nil then
+                return { kind = "talk", dialogue = rule.dialogue, raw = trimmed }
+            end
+        end
+    end
+
+    for _, rule in COMBAT_PATTERNS do
+        if string.find(low, rule.needle, 1, true) ~= nil then
+            return { kind = "combat", mob = rule.mob, raw = trimmed }
+        end
+    end
+
+    for _, rule in TALK_PATTERNS do
+        if string.find(low, rule.needle, 1, true) ~= nil then
+            return { kind = "talk", dialogue = rule.dialogue, raw = trimmed }
+        end
+    end
+
+    return { kind = "unknown", raw = trimmed }
+end
+
+-- Computes safe combat hover coordinates relative to a target mob.
+function yba_story.attackPosition(mx, my, mz, lookX, lookZ, method, distance)
+    local dist = tonumber(distance) or 6
+    if method == "Above" then
+        return mx, my + dist, mz
+    elseif method == "Behind" then
+        local lx = tonumber(lookX) or 0
+        local lz = tonumber(lookZ) or -1
+        local mag = math.sqrt(lx * lx + lz * lz)
+        if mag > 0.001 then
+            lx, lz = lx / mag, lz / mag
+        else
+            lx, lz = 0, -1
+        end
+        return mx - lx * dist, my, mz - lz * dist
+    end
+    -- default "Below": safest against YBA boss hitboxes
+    return mx, my - dist, mz
+end
+
+local function readVal(parent, name)
+    if parent == nil then
+        return nil
+    end
+    local ok, child = pcall(function() return parent:FindFirstChild(name) end)
+    if not ok or child == nil then
+        return nil
+    end
+    local okV, v = pcall(function() return child.Value end)
+    return if okV then v else nil
+end
+
+-- Reads PlayerStats + Character combat info from Roblox objects.
+function yba_story.readState(player, character)
+    local stats = nil
+    if player ~= nil then
+        local ok, f = pcall(function() return player:FindFirstChild("PlayerStats") end)
+        if ok then
+            stats = f
+        end
+    end
+
+    local quest = readVal(stats, "Quest")
+    local questProgress = tonumber(readVal(stats, "QuestProgress")) or 0
+    local questMax = tonumber(readVal(stats, "QuestMaxProgress")) or 0
+    local level = tonumber(readVal(stats, "Level")) or 1
+    local prestige = tonumber(readVal(stats, "Prestige")) or 0
+    local cash = tonumber(readVal(stats, "Money")) or tonumber(readVal(stats, "Cash")) or 0
+    local rawStand = readVal(stats, "Stand")
+    local stand = if type(rawStand) == "string" and rawStand ~= "None" then rawStand else ""
+
+    local alive = false
+    local morphPresent = false
+    if character ~= nil then
+        local okR, root = pcall(function() return character:FindFirstChild("HumanoidRootPart") end)
+        local okH, hum = pcall(function() return character:FindFirstChildOfClass("Humanoid") end)
+        alive = okR and root ~= nil and (not okH or hum == nil or hum.Health > 0)
+        local okM, m = pcall(function() return character:FindFirstChild("StandMorph") end)
+        morphPresent = okM and m ~= nil
+    end
+
+    return {
+        quest = if type(quest) == "string" then quest else "",
+        questProgress = questProgress,
+        questMax = questMax,
+        level = level,
+        prestige = prestige,
+        cash = cash,
+        stand = stand,
+        morphPresent = morphPresent,
+        alive = alive,
+    }
+end
+
+-- Finds a live mob matching mobName inside a Living folder (excluding real players).
+function yba_story.findMob(livingFolder, mobName, playerNames)
+    if livingFolder == nil or type(mobName) ~= "string" or mobName == "" then
+        return nil
+    end
+    local ok, children = pcall(function() return livingFolder:GetChildren() end)
+    if not ok or type(children) ~= "table" then
+        return nil
+    end
+    local needle = string.lower(mobName)
+    local best, bestExact = nil, false
+    for _, model in children do
+        if model == nil or model.ClassName ~= "Model" then
+            continue
+        end
+        local name = model.Name
+        if playerNames ~= nil and playerNames[name] then
+            continue
+        end
+        local low = string.lower(name)
+        local exact = low == needle
+        if not exact and string.find(low, needle, 1, true) == nil then
+            continue
+        end
+        local okH, hum = pcall(function() return model:FindFirstChildOfClass("Humanoid") end)
+        local okR, root = pcall(function() return model:FindFirstChild("HumanoidRootPart") end)
+        if not okH or hum == nil or hum.Health <= 0 or not okR or root == nil then
+            continue
+        end
+        if exact and not bestExact then
+            best = model
+            bestExact = true
+            break
+        elseif best == nil then
+            best = model
+        end
+    end
+    return best
+end
+
+local Story = {}
+Story.__index = Story
+
+-- deps:
+--   readState() -> state table (yba_story.readState)
+--   isDialogueOpen() -> boolean
+--   advanceDialogue() -> boolean        clicks positive option in DialogueGui
+--   callNpc(dialogueName) -> boolean    triggers ProximityPrompt in Workspace.Dialogues
+--   findMob(mobName) -> { x, y, z, lookX, lookZ, name } or nil
+--   moveTo(x, y, z, lookAtX, lookAtY, lookAtZ)
+--   summonStand()
+--   attackM1()
+--   useSkill(key)
+--   notify(title, text)                 optional
+function yba_story.new(deps)
+    return setmetatable({
+        deps = deps,
+        storyIndex = 1,
+        talkTries = 0,
+        lastTalk = -math.huge,
+        lastDialogueStep = -math.huge,
+        lastM1 = -math.huge,
+        lastSkill = -math.huge,
+        skillCursor = 1,
+        lastSummon = -math.huge,
+        lastPrestige = nil,
+        status = "Ожидание",
+        activeMode = "idle",      -- "idle" | "story" | "grind" | "prestige" | "done"
+        notifiedMax = false,
+    }, Story)
+end
+
+function Story:reset()
+    self.storyIndex = 1
+    self.talkTries = 0
+    self.lastTalk = -math.huge
+    self.lastPrestige = nil
+    self.activeMode = "idle"
+    self.notifiedMax = false
+    self.status = "Ожидание"
+end
+
+function Story:stop()
+    self.activeMode = "idle"
+    self.status = "Остановлено"
+end
+
+local function doCombat(self, now, mobName, st, opts)
+    local mob = self.deps.findMob(mobName)
+    if mob == nil then
+        self.status = "Ищу моба: " .. mobName
+        return
+    end
+
+    local tx, ty, tz = yba_story.attackPosition(
+        mob.x, mob.y, mob.z,
+        mob.lookX, mob.lookZ,
+        opts.method or "Below",
+        opts.distance or 6
+    )
+    self.deps.moveTo(tx, ty, tz, mob.x, mob.y, mob.z)
+
+    if st.stand ~= "" and not st.morphPresent and now - self.lastSummon >= yba_story.summon_retry then
+        self.lastSummon = now
+        if self.deps.summonStand ~= nil then
+            self.deps.summonStand()
+        end
+    end
+
+    if now - self.lastM1 >= yba_story.m1_cooldown then
+        self.lastM1 = now
+        if self.deps.attackM1 ~= nil then
+            self.deps.attackM1()
+        end
+    end
+
+    if opts.autoSkills and self.deps.useSkill ~= nil and now - self.lastSkill >= yba_story.skill_cooldown then
+        local keys = yba_story.skillKeys
+        local key = keys[self.skillCursor]
+        self.skillCursor = (self.skillCursor % #keys) + 1
+        self.lastSkill = now
+        self.deps.useSkill(key)
+    end
+
+    if st.questMax > 0 then
+        self.status = string.format("Бой: %s (%d/%d)", mob.name or mobName, st.questProgress, st.questMax)
+    else
+        self.status = "Бой: " .. (mob.name or mobName)
+    end
+end
+
+-- One tick of Auto Storyline + Auto Prestige.
+-- opts: { autoStory = bool, autoPrestige = bool, method = "Below"|"Behind"|"Above", distance = number, autoSkills = bool }
+function Story:step(now, opts)
+    opts = opts or {}
+    if not opts.autoStory and not opts.autoPrestige then
+        self.activeMode = "idle"
+        return self.status
+    end
+
+    local st = self.deps.readState()
+    if st == nil or not st.alive then
+        self.status = "Ждём персонажа..."
+        return self.status
+    end
+
+    -- Detect Prestige completion -> restart storyline from #1!
+    if self.lastPrestige ~= nil and st.prestige > self.lastPrestige then
+        self.storyIndex = 1
+        self.talkTries = 0
+        self.notifiedMax = false
+        if self.deps.notify ~= nil then
+            self.deps.notify("Calcite", "Auto Prestige: получен Prestige " .. tostring(st.prestige) .. "!")
+        end
+    end
+    self.lastPrestige = st.prestige
+
+    -- Advance open dialogue first so we never double-trigger NPCs while a box is on screen
+    if self.deps.isDialogueOpen ~= nil and self.deps.isDialogueOpen() then
+        if now - self.lastDialogueStep >= yba_story.dialogue_step then
+            self.lastDialogueStep = now
+            if self.deps.advanceDialogue ~= nil then
+                self.deps.advanceDialogue()
+            end
+        end
+        return self.status
+    end
+
+    -- 1. Auto Prestige check (highest priority once eligible!)
+    if opts.autoPrestige then
+        local reqLevel, reqCash = yba_story.prestigeRequirement(st.prestige)
+        if reqLevel == nil then
+            if not opts.autoStory then
+                self.activeMode = "done"
+                self.status = "Prestige 3 (максимум)"
+                if not self.notifiedMax and self.deps.notify ~= nil then
+                    self.notifiedMax = true
+                    self.deps.notify("Calcite", "Auto Prestige: достигнут максимальный Prestige 3!")
+                end
+                return self.status
+            end
+        elseif st.level >= reqLevel then
+            if st.cash >= reqCash then
+                self.activeMode = "prestige"
+                self.status = string.format("Prestige %d -> %d...", st.prestige, st.prestige + 1)
+                if now - self.lastTalk >= yba_story.talk_retry then
+                    self.lastTalk = now
+                    self.deps.callNpc("Prestige Master")
+                end
+                return self.status
+            else
+                -- Need cash for prestige -> farm repeatable quest/mobs
+                self.activeMode = "grind"
+                local grind = yba_story.grindForLevel(st.level)
+                local parsed = yba_story.parseQuest(st.quest)
+                if parsed.kind == "combat" then
+                    doCombat(self, now, parsed.mob, st, opts)
+                else
+                    doCombat(self, now, grind.mob, st, opts)
+                end
+                self.status = string.format("Копим $%d/$%d для Prestige", st.cash, reqCash)
+                return self.status
+            end
+        end
+    end
+
+    -- 2. Handle active quest (combat or talk)
+    local parsed = yba_story.parseQuest(st.quest)
+    if parsed.kind == "combat" then
+        self.activeMode = "story"
+        self.talkTries = 0
+        doCombat(self, now, parsed.mob, st, opts)
+        return self.status
+    elseif parsed.kind == "talk" and opts.autoStory then
+        self.activeMode = "story"
+        self.status = "Диалог: " .. parsed.dialogue
+        if now - self.lastTalk >= yba_story.talk_retry then
+            self.lastTalk = now
+            self.deps.callNpc(parsed.dialogue)
+        end
+        return self.status
+    end
+
+    -- 3. No active quest: advance Storyline #1..#14 if enabled
+    if opts.autoStory and self.storyIndex <= #yba_story.chain then
+        local stepInfo = yba_story.chain[self.storyIndex]
+        if st.level < stepInfo.minLevel then
+            -- Level-gated: farm repeatable quest/mob until level requirement is met
+            self.activeMode = "grind"
+            local grind = yba_story.grindForLevel(st.level)
+            if now - self.lastTalk >= yba_story.talk_retry * 2 then
+                self.lastTalk = now
+                self.deps.callNpc(grind.dialogue)
+            end
+            doCombat(self, now, grind.mob, st, opts)
+            self.status = string.format("Кач Lv %d/%d для %s", st.level, stepInfo.minLevel, stepInfo.dialogue)
+            return self.status
+        end
+
+        self.activeMode = "story"
+        self.status = string.format("Сюжет %d/14: %s", self.storyIndex, stepInfo.npc)
+        if now - self.lastTalk >= yba_story.talk_retry then
+            self.lastTalk = now
+            self.talkTries += 1
+            if self.talkTries > yba_story.max_talk_tries then
+                -- NPC did not give a quest (already completed earlier): advance to next step
+                self.storyIndex += 1
+                self.talkTries = 0
+            else
+                self.deps.callNpc(stepInfo.dialogue)
+            end
+        end
+        return self.status
+    end
+
+    -- 4. Storyline finished (or story disabled) + Auto Prestige still needs levels -> level farm
+    if opts.autoPrestige then
+        local reqLevel = yba_story.prestigeRequirement(st.prestige)
+        if reqLevel ~= nil and st.level < reqLevel then
+            self.activeMode = "grind"
+            local grind = yba_story.grindForLevel(st.level)
+            if now - self.lastTalk >= yba_story.talk_retry * 2 then
+                self.lastTalk = now
+                self.deps.callNpc(grind.dialogue)
+            end
+            doCombat(self, now, grind.mob, st, opts)
+            self.status = string.format("Кач Lv %d/%d (Prestige %d)", st.level, reqLevel, st.prestige)
+            return self.status
+        end
+    end
+
+    self.activeMode = "done"
+    self.status = "Сюжет 14/14 пройден"
+    return self.status
+end
+
+return yba_story
 end
 
 __modules["yba_waypoints"] = function(require)
