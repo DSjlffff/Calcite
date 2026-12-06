@@ -27124,6 +27124,10 @@ function yba_bridge.new(ctx)
         hopping = false,
         lastWalk = nil,
         lastPilot = nil,
+        pilotPosMover = nil,
+        pilotOriMover = nil,
+        pilotRenderBound = false,
+        pilotHeartbeat = nil,
         invCounts = {},
         invAt = -math.huge,
         notifiedRare = {},          -- prompt/model -> true
@@ -27836,6 +27840,32 @@ function yba_bridge.new(ctx)
         ui.notify("Calcite", "Ошибка Auto Storyline, остановлен. Подробности в консоли.")
     end)
 
+    local runService = nil
+    pcall(function() runService = game:GetService("RunService") end)
+    local PILOT_STEP_NAME = "CalciteYbaPilot"
+
+    local function destroyPilotMovers()
+        if state.pilotPosMover ~= nil then
+            pcall(function() state.pilotPosMover:Destroy() end)
+            state.pilotPosMover = nil
+        end
+        if state.pilotOriMover ~= nil then
+            pcall(function() state.pilotOriMover:Destroy() end)
+            state.pilotOriMover = nil
+        end
+    end
+
+    local function unbindPilotLoops()
+        if state.pilotRenderBound and runService ~= nil then
+            pcall(function() runService:UnbindFromRenderStep(PILOT_STEP_NAME) end)
+            state.pilotRenderBound = false
+        end
+        if state.pilotHeartbeat ~= nil then
+            pcall(function() state.pilotHeartbeat:Disconnect() end)
+            state.pilotHeartbeat = nil
+        end
+    end
+
     -- Universal Stand Pilot controller (yba_pilot.lua)
     local pilot = yba_pilot.new({
         getCharacter = function()
@@ -27848,50 +27878,84 @@ function yba_bridge.new(ctx)
         getCamera = function()
             return workspace.CurrentCamera
         end,
-        applyAlign = function(alignPos, alignOri, standAttach, x, y, z, yawX, yawZ)
+        detachServerAlign = function(alignPos, alignOri)
             pcall(function()
                 if alignPos ~= nil then
-                    alignPos.Enabled = true
-                    alignPos.Mode = env.Enum.PositionAlignmentMode.OneAttachment
-                    alignPos.Attachment0 = standAttach
-                    alignPos.MaxForce = 1e7
-                    alignPos.Responsiveness = 200
-                    -- StandAttach sits at local Y = -0.35 on StandMorph.HumanoidRootPart
-                    alignPos.Position = env.Vector3.new(x, y - 0.35, z)
+                    alignPos.Attachment0 = nil
+                    alignPos.Enabled = false
                 end
                 if alignOri ~= nil then
-                    alignOri.Enabled = true
-                    alignOri.Mode = env.Enum.OrientationAlignmentMode.OneAttachment
+                    alignOri.Attachment0 = nil
+                    alignOri.Enabled = false
+                end
+            end)
+        end,
+        restoreServerAlign = function(alignPos, alignOri, standAttach)
+            pcall(function()
+                if alignPos ~= nil then
+                    alignPos.Attachment0 = standAttach
+                    alignPos.Enabled = true
+                end
+                if alignOri ~= nil then
                     alignOri.Attachment0 = standAttach
-                    alignOri.Responsiveness = 200
-                    if env.CFrame.lookAt ~= nil and type(yawX) == "number" and type(yawZ) == "number" then
-                        alignOri.CFrame = env.CFrame.lookAt(env.Vector3.new(0, 0, 0), env.Vector3.new(yawX, 0, yawZ))
+                    alignOri.Enabled = true
+                end
+            end)
+        end,
+        holdStand = function(root, standAttach, x, y, z, yawX, yawZ)
+            if root == nil then
+                return
+            end
+            pcall(function()
+                local targetPos = env.Vector3.new(x, y, z)
+                local targetCF = targetPos
+                if env.CFrame.lookAt ~= nil and type(yawX) == "number" and type(yawZ) == "number" then
+                    targetCF = env.CFrame.lookAt(targetPos, env.Vector3.new(x + yawX, y, z + yawZ))
+                else
+                    targetCF = env.CFrame.new(x, y, z)
+                end
+
+                -- Client-owned rigid AlignPosition + AlignOrientation hold stand at 240Hz against gravity
+                if standAttach ~= nil and env.Instance ~= nil then
+                    local ap = state.pilotPosMover
+                    if ap == nil or ap.Parent ~= standAttach then
+                        if ap ~= nil then pcall(function() ap:Destroy() end) end
+                        ap = env.Instance.new("AlignPosition")
+                        ap.Name = "CalcitePilotPos"
+                        ap.Mode = env.Enum.PositionAlignmentMode.OneAttachment
+                        ap.Attachment0 = standAttach
+                        ap.RigidityEnabled = true
+                        ap.MaxForce = 1e7
+                        ap.Responsiveness = 200
+                        ap.Parent = standAttach
+                        state.pilotPosMover = ap
                     end
+                    ap.Position = env.Vector3.new(x, y - 0.35, z)
+
+                    local ao = state.pilotOriMover
+                    if ao == nil or ao.Parent ~= standAttach then
+                        if ao ~= nil then pcall(function() ao:Destroy() end) end
+                        ao = env.Instance.new("AlignOrientation")
+                        ao.Name = "CalcitePilotOri"
+                        ao.Mode = env.Enum.OrientationAlignmentMode.OneAttachment
+                        ao.Attachment0 = standAttach
+                        ao.RigidityEnabled = true
+                        ao.Responsiveness = 200
+                        ao.Parent = standAttach
+                        state.pilotOriMover = ao
+                    end
+                    ao.CFrame = targetCF
                 end
-            end)
-        end,
-        restoreAlign = function(alignPos, alignOri, standAttach, saved)
-            pcall(function()
-                if alignPos ~= nil then
-                    alignPos.Mode = (saved and saved.posMode) or env.Enum.PositionAlignmentMode.TwoAttachment
-                    alignPos.Attachment0 = standAttach
-                    alignPos.MaxForce = (saved and saved.posMaxForce) or 100000
-                    alignPos.Responsiveness = (saved and saved.posResp) or 70
-                    alignPos.Enabled = true
-                end
-                if alignOri ~= nil then
-                    alignOri.Mode = (saved and saved.oriMode) or env.Enum.OrientationAlignmentMode.TwoAttachment
-                    alignOri.Attachment0 = standAttach
-                    alignOri.Responsiveness = (saved and saved.oriResp) or 70
-                    alignOri.Enabled = true
-                end
-            end)
-        end,
-        zeroVelocity = function(root)
-            pcall(function()
+
+                -- Direct CFrame + zero velocity keeps replication crisp and prevents any physics drift
+                root.CFrame = targetCF
                 root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
                 root.AssemblyAngularVelocity = env.Vector3.new(0, 0, 0)
             end)
+        end,
+        releaseStand = function()
+            destroyPilotMovers()
+            unbindPilotLoops()
         end,
         raycastGround = function(x, fromY, z)
             if roamParams == nil then
@@ -27905,19 +27969,31 @@ function yba_bridge.new(ctx)
             end
             return ray.Position.Y
         end,
-        setStandCFrame = function(root, x, y, z, yawX, yawZ)
-            if root == nil then
-                return
-            end
-            local pos = env.Vector3.new(x, y, z)
-            if env.CFrame.lookAt ~= nil and type(yawX) == "number" and type(yawZ) == "number" then
-                root.CFrame = env.CFrame.lookAt(pos, env.Vector3.new(x + yawX, y, z + yawZ))
-            else
-                root.CFrame = env.CFrame.new(x, y, z)
-            end
-            root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
-        end,
     })
+
+    local function ensurePilotLoops()
+        if runService == nil then
+            return
+        end
+        if not state.pilotRenderBound and runService.BindToRenderStep ~= nil then
+            local ok = pcall(function()
+                -- Priority Camera - 1 (199): runs AFTER YBA's RenderStepped camera resets and RIGHT BEFORE Roblox CameraModule (200)
+                runService:BindToRenderStep(PILOT_STEP_NAME, env.Enum.RenderPriority.Camera.Value - 1, function()
+                    pilot:enforceCameraAndHold()
+                end)
+            end)
+            if ok then
+                state.pilotRenderBound = true
+            end
+        end
+        if state.pilotHeartbeat == nil and runService.Heartbeat ~= nil then
+            pcall(function()
+                state.pilotHeartbeat = runService.Heartbeat:Connect(function()
+                    pilot:enforceCameraAndHold()
+                end)
+            end)
+        end
+    end
 
     local pilotGuard = guard.new(function(now, s, wantPilot)
         local dt = if state.lastPilot == nil then 1 / 60 else math.max(0, math.min(0.1, now - state.lastPilot))
@@ -27935,9 +28011,15 @@ function yba_bridge.new(ctx)
             up = (if down(KC.Space) then 1 else 0) - (if down(KC.LeftShift) then 1 else 0)
         end
         local cam = workspace.CurrentCamera
-        pilot:step(dt, wantPilot, forward, right, up, cam and cam.CFrame or nil, s.ybaPilot)
+        local isActive = pilot:step(dt, wantPilot, forward, right, up, cam and cam.CFrame or nil, s.ybaPilot)
+        if isActive then
+            ensurePilotLoops()
+        else
+            unbindPilotLoops()
+        end
     end, function(message)
         pcall(function() pilot:deactivate() end)
+        unbindPilotLoops()
         warnFn("Calcite: Stand Pilot stopped after an error\n" .. tostring(message))
     end)
 
@@ -28050,6 +28132,8 @@ function yba_bridge.new(ctx)
         pcall(function() roller:stop() end)
         pcall(function() story:stop() end)
         pcall(function() pilot:deactivate() end)
+        unbindPilotLoops()
+        destroyPilotMovers()
         if state.wasAutoNoclip and noclipper ~= nil then
             pcall(function() noclipper:step(false) end)
             state.wasAutoNoclip = false
@@ -28152,14 +28236,15 @@ end
 
 __modules["yba_pilot"] = function(require)
 -- Universal Stand Pilot for YBA: lets any Stand enter Pilot mode (Fly or Walk) without requiring a native Pilot skill.
--- Based on tools/yba_pilot_probe.txt (live StandMorph dump):
---   - StandMorph.HumanoidRootPart.StandAttach holds AlignPosition & AlignOrientation
---     (TwoAttachment: Att0 = StandMorph.HRP.StandAttach, Att1 = Char.HRP.StandAttach)
---   - Switching AlignPosition & AlignOrientation to OneAttachment (keeping Att0 = StandAttach) lets the Roblox
---     240Hz physics solver hold the stand at our tracked logical position (self.posX/Y/Z) with ZERO gravity sink,
---     smooth network replication, and full immunity to YBA moving Char.HRP.StandAttach during M1/Barrage!
---   - Character.Humanoid.WalkSpeed is kept at 0 every frame (resisting M1/Barrage speed changes) and CameraSubject
---     points to StandMorph.AnimationController (Humanoid).
+-- Based on tools/yba_pilot_probe.txt + live testing on non-pilot stands (e.g. Star Platinum):
+--   - Server creates AlignPosition & AlignOrientation under StandMorph.HumanoidRootPart.StandAttach (TwoAttachment)
+--   - Non-pilot stands have HipHeight=0 and CanCollide=false on legs (only UpperTorso/LowerTorso collide), so an active
+--     Humanoid (AnimationController) shoves the stand waist-deep into the road unless PlatformStand = true
+--   - Non-pilot stands may have a non-Humanoid AnimationController, and YBA's RenderStepped loop resets CameraSubject
+--     back to Character.Humanoid -> we point CameraSubject to StandMorph.HumanoidRootPart (always a valid BasePart)
+--     from BindToRenderStep(Camera - 1) so Roblox CameraModule always tracks the stand!
+--   - Detaching server AlignPosition/AlignOrientation and driving our own rigid client OneAttachment movers + CFrame
+--     from tracked Lua coordinates (posX/posY/posZ) completely eliminates gravity sink and floor clipping.
 -- Pure logic over injected deps; checked by tests/yba_pilot_test.lua.
 local yba_pilot = {}
 
@@ -28174,12 +28259,11 @@ Pilot.__index = Pilot
 --   getCharacter() -> Model | nil
 --   getStandMorph() -> Model | nil
 --   getCamera() -> Camera | nil
---   applyAlign(alignPos, alignOri, standAttach, x, y, z, yawX, yawZ)
---       switches alignPos/alignOri to OneAttachment at (x,y,z) facing (yawX, yawZ)
---   restoreAlign(alignPos, alignOri, standAttach, saved)
---       restores TwoAttachment mode & original MaxForce/Responsiveness
---   setStandCFrame(root, x, y, z, yawX, yawZ)    fallback when StandMorph has no AlignPosition
---   zeroVelocity(root)                           optional: zeroes AssemblyLinearVelocity
+--   detachServerAlign(alignPos, alignOri)        disables server AlignPosition/AlignOrientation (Attachment0 = nil, Enabled = false)
+--   restoreServerAlign(alignPos, alignOri, att)  restores server Attachment0 = att, Enabled = true
+--   holdStand(root, standAttach, x, y, z, yawX, yawZ)
+--       creates/updates rigid client OneAttachment AlignPosition+AlignOrientation AND sets CFrame + zeroes velocity
+--   releaseStand()                               destroys client OneAttachment movers
 --   raycastGround(x, fromY, z) -> groundY | nil  optional: downward raycast excluding Character & StandMorph
 function yba_pilot.new(deps)
     return setmetatable({
@@ -28188,8 +28272,13 @@ function yba_pilot.new(deps)
         posX = nil,
         posY = nil,
         posZ = nil,
+        yawX = 0,
+        yawZ = -1,
         velY = 0,
         savedMorph = nil,
+        savedStandRoot = nil,
+        savedAnimHum = nil,
+        savedAnimPlatform = nil,
         savedCharHum = nil,
         savedWalkSpeed = nil,
         savedJumpPower = nil,
@@ -28198,7 +28287,6 @@ function yba_pilot.new(deps)
         savedStandAttach = nil,
         savedAlignPos = nil,
         savedAlignOri = nil,
-        savedAlignProps = nil,
         savedCollide = {},      -- part -> original CanCollide boolean
     }, Pilot)
 end
@@ -28215,6 +28303,17 @@ local function findStandAttachments(morph)
     local alignPos = standAttach and standAttach:FindFirstChildOfClass("AlignPosition") or standRoot:FindFirstChildOfClass("AlignPosition")
     local alignOri = standAttach and standAttach:FindFirstChildOfClass("AlignOrientation") or standRoot:FindFirstChildOfClass("AlignOrientation")
     return standRoot, standAttach, alignPos, alignOri
+end
+
+local function isHumanoid(obj)
+    if obj == nil then
+        return false
+    end
+    if obj.ClassName == "Humanoid" then
+        return true
+    end
+    local ok, yes = pcall(function() return obj:IsA("Humanoid") end)
+    return ok and yes == true
 end
 
 local function setStandNoClip(self, morph, enabled)
@@ -28241,17 +28340,40 @@ local function setStandNoClip(self, morph, enabled)
     end
 end
 
--- Restores StandMorph attachments (TwoAttachment), body WalkSpeed/JumpPower, collisions and CameraSubject.
+-- Enforces CameraSubject + rigid hold (called from BindToRenderStep(Camera - 1) so YBA cannot override CameraSubject).
+function Pilot:enforceCameraAndHold()
+    if not self.active or self.savedStandRoot == nil then
+        return
+    end
+    local cam = self.deps.getCamera()
+    if cam ~= nil then
+        pcall(function()
+            if cam.CameraSubject ~= self.savedStandRoot then
+                cam.CameraSubject = self.savedStandRoot
+            end
+        end)
+    end
+    if self.posX ~= nil and self.deps.holdStand ~= nil then
+        pcall(self.deps.holdStand, self.savedStandRoot, self.savedStandAttach, self.posX, self.posY, self.posZ, self.yawX, self.yawZ)
+    end
+end
+
+-- Restores server StandMorph attachments, PlatformStand, body WalkSpeed/JumpPower, collisions and CameraSubject.
 function Pilot:deactivate()
     if not self.active and self.savedCharHum == nil and self.savedAlignPos == nil then
         return
     end
     self.active = false
 
+    -- Destroy client pilot movers first
+    if self.deps.releaseStand ~= nil then
+        pcall(self.deps.releaseStand)
+    end
+
     -- Re-attach stand to character shoulder
     if self.savedAlignPos ~= nil or self.savedAlignOri ~= nil then
-        if self.deps.restoreAlign ~= nil then
-            pcall(self.deps.restoreAlign, self.savedAlignPos, self.savedAlignOri, self.savedStandAttach, self.savedAlignProps)
+        if self.deps.restoreServerAlign ~= nil then
+            pcall(self.deps.restoreServerAlign, self.savedAlignPos, self.savedAlignOri, self.savedStandAttach)
         else
             if self.savedAlignPos ~= nil and self.savedStandAttach ~= nil then
                 pcall(function()
@@ -28266,6 +28388,13 @@ function Pilot:deactivate()
                 end)
             end
         end
+    end
+
+    -- Restore StandMorph Humanoid.PlatformStand
+    if self.savedAnimHum ~= nil then
+        pcall(function()
+            self.savedAnimHum.PlatformStand = self.savedAnimPlatform == true
+        end)
     end
 
     -- Restore StandMorph part collisions
@@ -28303,6 +28432,9 @@ function Pilot:deactivate()
     self.posX, self.posY, self.posZ = nil, nil, nil
     self.velY = 0
     self.savedMorph = nil
+    self.savedStandRoot = nil
+    self.savedAnimHum = nil
+    self.savedAnimPlatform = nil
     self.savedCharHum = nil
     self.savedWalkSpeed = nil
     self.savedJumpPower = nil
@@ -28311,7 +28443,6 @@ function Pilot:deactivate()
     self.savedStandAttach = nil
     self.savedAlignPos = nil
     self.savedAlignOri = nil
-    self.savedAlignProps = nil
 end
 
 local function clampRange(tx, ty, tz, bodyX, bodyY, bodyZ, maxRange)
@@ -28360,7 +28491,8 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
 
     local charHum = char:FindFirstChildOfClass("Humanoid")
     local charRoot = char:FindFirstChild("HumanoidRootPart")
-    local animCtrl = morph:FindFirstChild("AnimationController") or morph:FindFirstChildOfClass("Humanoid")
+    local rawAnim = morph:FindFirstChild("AnimationController") or morph:FindFirstChildOfClass("Humanoid")
+    local animHum = if isHumanoid(rawAnim) then rawAnim else nil
     local cam = self.deps.getCamera()
 
     -- If stand was re-summoned (new StandMorph instance), cleanly re-capture state
@@ -28376,16 +28508,12 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
     if not self.active then
         self.active = true
         self.savedMorph = morph
+        self.savedStandRoot = standRoot
+        self.savedAnimHum = animHum
+        self.savedAnimPlatform = animHum and animHum.PlatformStand or false
         self.savedStandAttach = standAttach
         self.savedAlignPos = alignPos
         self.savedAlignOri = alignOri
-        self.savedAlignProps = {
-            posMode = alignPos and alignPos.Mode or nil,
-            posMaxForce = alignPos and alignPos.MaxForce or nil,
-            posResp = alignPos and alignPos.Responsiveness or nil,
-            oriMode = alignOri and alignOri.Mode or nil,
-            oriResp = alignOri and alignOri.Responsiveness or nil,
-        }
         self.savedCharHum = charHum
         if charHum ~= nil then
             self.savedWalkSpeed = charHum.WalkSpeed
@@ -28396,7 +28524,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
             self.savedCamSubject = cam.CameraSubject
         end
 
-        -- Initialize tracked logical position once (never read back gravity-corrupted standRoot.Position each frame!)
+        -- Initialize tracked logical position once (never read back physics-drifted standRoot.Position each frame!)
         local sp = standRoot.Position
         if sp ~= nil and (bodyY == nil or sp.Y >= bodyY - 25) then
             self.posX, self.posY, self.posZ = sp.X, sp.Y, sp.Z
@@ -28406,6 +28534,27 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
             self.posX, self.posY, self.posZ = 0, 10, 0
         end
         self.velY = 0
+    end
+
+    -- Keep server AlignPosition / AlignOrientation detached every frame
+    if self.deps.detachServerAlign ~= nil then
+        pcall(self.deps.detachServerAlign, alignPos, alignOri)
+    else
+        if alignPos ~= nil then
+            pcall(function() alignPos.Attachment0 = nil; alignPos.Enabled = false end)
+        end
+        if alignOri ~= nil then
+            pcall(function() alignOri.Attachment0 = nil; alignOri.Enabled = false end)
+        end
+    end
+
+    -- Disable StandMorph Humanoid ground-shoving physics (HipHeight=0 on non-pilot stands shoves LowerTorso into floor!)
+    if animHum ~= nil then
+        pcall(function()
+            if animHum.PlatformStand ~= true then
+                animHum.PlatformStand = true
+            end
+        end)
     end
 
     -- Keep player body frozen every frame (YBA attacks modify WalkSpeed to 12/10/16 -> re-clamp to 0)
@@ -28421,12 +28570,13 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end
     end
 
-    -- Keep camera focused on stand Humanoid (AnimationController), matching native Pilot
+    -- Keep camera focused on StandMorph.HumanoidRootPart (always a valid BasePart on every stand!)
     if cam ~= nil then
-        local desiredSubject = animCtrl or standRoot
-        if cam.CameraSubject ~= desiredSubject then
-            cam.CameraSubject = desiredSubject
-        end
+        pcall(function()
+            if cam.CameraSubject ~= standRoot then
+                cam.CameraSubject = standRoot
+            end
+        end)
     end
 
     opts = opts or {}
@@ -28450,6 +28600,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
             rightX, rightZ = rx / rmag, rz / rmag
         end
     end
+    self.yawX, self.yawZ = lookX, lookZ
 
     local safeDt = if type(dt) == "number" and dt > 0 then math.min(dt, 0.1) else 0
 
@@ -28512,14 +28663,8 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
 
     self.posX, self.posY, self.posZ = clampRange(self.posX, self.posY, self.posZ, bodyX, bodyY, bodyZ, maxRange)
 
-    -- Hold stand rock-solid via its native AlignPosition/AlignOrientation in OneAttachment mode (240Hz physics lock)
-    if alignPos ~= nil and standAttach ~= nil and self.deps.applyAlign ~= nil then
-        self.deps.applyAlign(alignPos, alignOri, standAttach, self.posX, self.posY, self.posZ, lookX, lookZ)
-        if self.deps.zeroVelocity ~= nil then
-            self.deps.zeroVelocity(standRoot)
-        end
-    elseif self.deps.setStandCFrame ~= nil then
-        self.deps.setStandCFrame(standRoot, self.posX, self.posY, self.posZ, lookX, lookZ)
+    if self.deps.holdStand ~= nil then
+        pcall(self.deps.holdStand, standRoot, standAttach, self.posX, self.posY, self.posZ, self.yawX, self.yawZ)
     end
 
     return true
