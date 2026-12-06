@@ -27996,16 +27996,31 @@ function yba_bridge.new(ctx)
             if params == nil then
                 return nil
             end
-            local ignore = {}
-            local character = localPlayer.Character
-            if character ~= nil then table.insert(ignore, character) end
-            for _, folderName in { "Living", "Locations", "Dialogues", "Item_Spawns", "Effects", "Ignore", "FastTravel" } do
-                local f = workspace:FindFirstChild(folderName)
-                if f ~= nil then table.insert(ignore, f) end
-            end
-            params.FilterDescendantsInstances = ignore
 
-            -- Step past any invisible / non-collidable trigger boxes so Walk mode only stands on real solid ground
+            -- Prefer FilterType.Include on Workspace.Map + Terrain so attack VFX, barrage arms, hitboxes and
+            -- other players/stands spawned anywhere else in Workspace can NEVER be stepped on!
+            local mapFolder = workspace:FindFirstChild("Map")
+            if mapFolder ~= nil then
+                params.FilterType = env.Enum.RaycastFilterType.Include
+                local list = { mapFolder }
+                local terrain = workspace:FindFirstChildOfClass("Terrain")
+                if terrain ~= nil then
+                    table.insert(list, terrain)
+                end
+                params.FilterDescendantsInstances = list
+            else
+                params.FilterType = env.Enum.RaycastFilterType.Exclude
+                local ignore = {}
+                local character = localPlayer.Character
+                if character ~= nil then table.insert(ignore, character) end
+                for _, folderName in { "Living", "Locations", "Dialogues", "Item_Spawns", "Effects", "Ignore", "FastTravel" } do
+                    local f = workspace:FindFirstChild(folderName)
+                    if f ~= nil then table.insert(ignore, f) end
+                end
+                params.FilterDescendantsInstances = ignore
+            end
+
+            -- Only accept solid, anchored, opaque map geometry (or Terrain); skip any translucent/unanchored VFX
             local curY = fromY
             for _ = 1, 6 do
                 local ray = workspace:Raycast(env.Vector3.new(x, curY, z), env.Vector3.new(0, -120, 0), params)
@@ -28016,8 +28031,11 @@ function yba_bridge.new(ctx)
                 local solid = true
                 if inst ~= nil then
                     pcall(function()
-                        if inst.CanCollide == false or (type(inst.Transparency) == "number" and inst.Transparency >= 0.98) then
-                            solid = false
+                        if inst.ClassName ~= "Terrain" then
+                            if inst.CanCollide == false or inst.Anchored == false
+                                or (type(inst.Transparency) == "number" and inst.Transparency >= 0.5) then
+                                solid = false
+                            end
                         end
                     end)
                 end
@@ -28307,7 +28325,7 @@ __modules["yba_pilot"] = function(require)
 -- Pure logic over injected deps; checked by tests/yba_pilot_test.lua.
 local yba_pilot = {}
 
-yba_pilot.walk_height = 3.2      -- studs above ground hit in Walk mode
+yba_pilot.walk_height = 2.6      -- studs above ground hit in Walk mode (matches StandMorph foot height)
 yba_pilot.jump_velocity = 52     -- studs/sec upward impulse on Space in Walk mode
 yba_pilot.gravity = 150          -- studs/sec^2 downward acceleration in Walk mode
 yba_pilot.min_y = -40            -- safe floor above Roblox FallenPartsDestroyHeight
