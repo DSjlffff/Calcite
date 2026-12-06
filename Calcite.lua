@@ -28363,8 +28363,6 @@ function yba_pilot.new(deps)
         savedCharRoot = nil,
         savedCharHum = nil,
         savedWalkSpeed = nil,
-        savedJumpPower = nil,
-        savedAutoRotate = nil,
         savedCamSubject = nil,
         savedStandAttach = nil,
         savedAlignPos = nil,
@@ -28500,18 +28498,15 @@ function Pilot:deactivate()
     end
     setStandNoClip(self, self.savedMorph, false)
 
-    -- 6. Restore character WalkSpeed / JumpPower / AutoRotate
+    -- 6. Restore character WalkSpeed safely (capped at YBA's base 16 so anti-speedhack NEVER kills you
+    --    if a skill cancelled Sprinting while Pilot was active; never touch JumpPower or AutoRotate)
     if self.savedCharHum ~= nil then
         pcall(function()
-            if self.savedWalkSpeed ~= nil then
-                self.savedCharHum.WalkSpeed = if self.savedWalkSpeed > 0 then self.savedWalkSpeed else 16
+            local ws = self.savedWalkSpeed or 16
+            if ws <= 0 or ws > 16 then
+                ws = 16
             end
-            if self.savedJumpPower ~= nil then
-                self.savedCharHum.JumpPower = self.savedJumpPower
-            end
-            if self.savedAutoRotate ~= nil then
-                self.savedCharHum.AutoRotate = self.savedAutoRotate
-            end
+            self.savedCharHum.WalkSpeed = ws
         end)
     end
 
@@ -28537,8 +28532,6 @@ function Pilot:deactivate()
     self.savedCharRoot = nil
     self.savedCharHum = nil
     self.savedWalkSpeed = nil
-    self.savedJumpPower = nil
-    self.savedAutoRotate = nil
     self.savedCamSubject = nil
     self.savedStandAttach = nil
     self.savedAlignPos = nil
@@ -28614,8 +28607,6 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         self.savedCharHum = charHum
         if charHum ~= nil then
             self.savedWalkSpeed = charHum.WalkSpeed
-            self.savedJumpPower = charHum.JumpPower
-            self.savedAutoRotate = charHum.AutoRotate
         end
         if cam ~= nil then
             self.savedCamSubject = cam.CameraSubject
@@ -28653,17 +28644,9 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end)
     end
 
-    -- Keep player body frozen every frame
-    if charHum ~= nil then
-        if charHum.WalkSpeed ~= 0 then
-            charHum.WalkSpeed = 0
-        end
-        if charHum.JumpPower ~= 0 then
-            charHum.JumpPower = 0
-        end
-        if charHum.AutoRotate ~= false then
-            charHum.AutoRotate = false
-        end
+    -- Keep player body stationary via WalkSpeed = 0 (exact match to native YBA Pilot; never touch JumpPower/AutoRotate)
+    if charHum ~= nil and charHum.WalkSpeed ~= 0 then
+        charHum.WalkSpeed = 0
     end
 
     -- Keep camera focused on StandMorph.HumanoidRootPart
