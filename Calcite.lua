@@ -3578,6 +3578,7 @@ local pairs = {
     ["Режим пилота"] = "Pilot mode",
     ["Макс. дальность (0 = без лимита)"] = "Max range (0 = unlimited)",
     ["NoClip стенда (в Fly)"] = "Stand NoClip (in Fly)",
+    ["Тянуть тело под землёй (скиллы вдали)"] = "Follow body underground (long-range skills)",
     [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st", [" с"] = " s",
 }
 local catalog = {}
@@ -8959,9 +8960,10 @@ local function addYbaControls(farmTab, farmGroup, itemsGroup, playerTab, flyGrou
     slider(ybaUi.ybaPilotGroup, "YbaPilotSpeed", "Скорость", settings.ybaPilot, "speed", 16, 200, " ст/с")
     slider(ybaUi.ybaPilotGroup, "YbaPilotRange", "Макс. дальность (0 = без лимита)", settings.ybaPilot, "maxRange", 0, 300, " ст")
     toggle(ybaUi.ybaPilotGroup, "YbaPilotNoClip", "NoClip стенда (в Fly)", settings.ybaPilot, "noclip")
+    toggle(ybaUi.ybaPilotGroup, "YbaPilotFollowBody", "Тянуть тело под землёй (скиллы вдали)", settings.ybaPilot, "followBody")
     ybaUi.ybaPilotGroup:AddLabel("Работает на любом стенде: отцепляет StandMorph, переключает камеру на стенд и " ..
-        "удерживает тело на месте. Fly — WASD + Пробел/Shift; Walk — ходьба и прыжок как у родного пилота. " ..
-        "ПКМ по «Включено» — клавиша и режим.", true)
+        "удерживает тело на месте. Вдали от тела YBA режет скиллы — включи «Тянуть тело под землёй», чтобы тело " ..
+        "шло под стендом на глубине 12 ст и скиллы работали по всей карте. ПКМ по «Включено» — клавиша.", true)
 
     -- Auto Stand / Auto Shiny groupbox (right column of AutoFarm)
     ybaUi.ybaStandGroup = farmTab:AddRightGroupbox("Auto Stand / Shiny")
@@ -11720,8 +11722,9 @@ function settings.defaults(mode)
             enabled = false,
             mode = "Fly",           -- "Fly" | "Walk"
             speed = 45,             -- studs/sec
-            maxRange = 120,         -- studs from body (0 = unlimited)
+            maxRange = 80,          -- studs from body when followBody is off (0 = unlimited)
             noclip = true,          -- Fly mode NoClip on StandMorph torso
+            followBody = false,     -- hide body ~12 studs underground below stand so skills work at any range
         },
         -- labels on the things the player can interact with (anything that shows a "press E" prompt)
         items = {
@@ -27957,6 +27960,32 @@ function yba_bridge.new(ctx)
             destroyPilotMovers()
             unbindPilotLoops()
         end,
+        snapStandToBody = function(standRoot, charRoot)
+            pcall(function()
+                local charAttach = charRoot:FindFirstChild("StandAttach")
+                if charAttach ~= nil and charAttach.WorldCFrame ~= nil then
+                    standRoot.CFrame = charAttach.WorldCFrame
+                else
+                    standRoot.CFrame = charRoot.CFrame
+                end
+                standRoot.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
+                standRoot.AssemblyAngularVelocity = env.Vector3.new(0, 0, 0)
+                charRoot.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
+                charRoot.AssemblyAngularVelocity = env.Vector3.new(0, 0, 0)
+            end)
+        end,
+        moveBody = function(charRoot, x, y, z)
+            pcall(function()
+                local cur = charRoot.CFrame
+                if cur ~= nil and cur.Rotation ~= nil then
+                    charRoot.CFrame = env.CFrame.new(x, y, z) * cur.Rotation
+                else
+                    charRoot.CFrame = env.CFrame.new(x, y, z)
+                end
+                charRoot.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
+                charRoot.AssemblyAngularVelocity = env.Vector3.new(0, 0, 0)
+            end)
+        end,
         raycastGround = function(x, fromY, z)
             if roamParams == nil then
                 return nil
@@ -28112,10 +28141,11 @@ function yba_bridge.new(ctx)
             farm:stop()
         end
 
-        -- Auto NoClip while YBA glider / combat / fly is moving the character
+        -- Auto NoClip while YBA glider / combat / fly / underground Pilot body follow is moving the character
         local wantAutoNoclip = (farmOn and not manualMove and not storyMoving)
             or storyMoving
             or (flyActive and s.fly ~= nil and s.fly.noclip == true)
+            or (pilot.active and pilot.bodyFollowing)
         if noclipper ~= nil and not (s.noclip ~= nil and s.noclip.enabled) then
             if wantAutoNoclip then
                 noclipper:step(true)
@@ -28236,21 +28266,22 @@ end
 
 __modules["yba_pilot"] = function(require)
 -- Universal Stand Pilot for YBA: lets any Stand enter Pilot mode (Fly or Walk) without requiring a native Pilot skill.
--- Based on tools/yba_pilot_probe.txt + live testing on non-pilot stands (e.g. Star Platinum):
+-- Based on tools/yba_pilot_probe.txt + live testing:
 --   - Server creates AlignPosition & AlignOrientation under StandMorph.HumanoidRootPart.StandAttach (TwoAttachment)
---   - Non-pilot stands have HipHeight=0 and CanCollide=false on legs (only UpperTorso/LowerTorso collide), so an active
---     Humanoid (AnimationController) shoves the stand waist-deep into the road unless PlatformStand = true
---   - Non-pilot stands may have a non-Humanoid AnimationController, and YBA's RenderStepped loop resets CameraSubject
---     back to Character.Humanoid -> we point CameraSubject to StandMorph.HumanoidRootPart (always a valid BasePart)
---     from BindToRenderStep(Camera - 1) so Roblox CameraModule always tracks the stand!
---   - Detaching server AlignPosition/AlignOrientation and driving our own rigid client OneAttachment movers + CFrame
---     from tracked Lua coordinates (posX/posY/posZ) completely eliminates gravity sink and floor clipping.
+--   - Non-pilot stands have HipHeight=0 and CanCollide=false on legs -> PlatformStand = true stops floor sinking
+--   - CameraSubject points to StandMorph.HumanoidRootPart via BindToRenderStep(Camera - 1) so YBA cannot reset it
+--   - On deactivate, StandMorph is snapped back to Character.HRP.StandAttach with zero velocity BEFORE re-enabling
+--     server AlignPosition & CanCollide, preventing the TwoAttachment rubber-band impulse / fling kill!
+--   - Optional followBody mode keeps Character gliding smoothly ~12 studs below the stand (underground with NoClip)
+--     so (Stand - Body) stays ~12 studs and YBA skills + Roblox SimulationRadius work at ANY distance!
 -- Pure logic over injected deps; checked by tests/yba_pilot_test.lua.
 local yba_pilot = {}
 
 yba_pilot.walk_height = 3.2      -- studs above ground hit in Walk mode
 yba_pilot.jump_velocity = 52     -- studs/sec upward impulse on Space in Walk mode
 yba_pilot.gravity = 150          -- studs/sec^2 downward acceleration in Walk mode
+yba_pilot.min_y = -40            -- safe floor above Roblox FallenPartsDestroyHeight
+yba_pilot.body_depth = 12        -- studs below stand when followBody is enabled
 
 local Pilot = {}
 Pilot.__index = Pilot
@@ -28259,16 +28290,18 @@ Pilot.__index = Pilot
 --   getCharacter() -> Model | nil
 --   getStandMorph() -> Model | nil
 --   getCamera() -> Camera | nil
---   detachServerAlign(alignPos, alignOri)        disables server AlignPosition/AlignOrientation (Attachment0 = nil, Enabled = false)
---   restoreServerAlign(alignPos, alignOri, att)  restores server Attachment0 = att, Enabled = true
+--   detachServerAlign(alignPos, alignOri)
+--   restoreServerAlign(alignPos, alignOri, att)
 --   holdStand(root, standAttach, x, y, z, yawX, yawZ)
---       creates/updates rigid client OneAttachment AlignPosition+AlignOrientation AND sets CFrame + zeroes velocity
+--   snapStandToBody(standRoot, charRoot)         places standRoot at charRoot.StandAttach & zeroes both velocities
+--   moveBody(charRoot, x, y, z)                  optional: moves body smoothly (for followBody underground mode)
 --   releaseStand()                               destroys client OneAttachment movers
 --   raycastGround(x, fromY, z) -> groundY | nil  optional: downward raycast excluding Character & StandMorph
 function yba_pilot.new(deps)
     return setmetatable({
         deps = deps,
         active = false,
+        bodyFollowing = false,
         posX = nil,
         posY = nil,
         posZ = nil,
@@ -28279,6 +28312,7 @@ function yba_pilot.new(deps)
         savedStandRoot = nil,
         savedAnimHum = nil,
         savedAnimPlatform = nil,
+        savedCharRoot = nil,
         savedCharHum = nil,
         savedWalkSpeed = nil,
         savedJumpPower = nil,
@@ -28356,21 +28390,41 @@ function Pilot:enforceCameraAndHold()
     if self.posX ~= nil and self.deps.holdStand ~= nil then
         pcall(self.deps.holdStand, self.savedStandRoot, self.savedStandAttach, self.posX, self.posY, self.posZ, self.yawX, self.yawZ)
     end
+    if self.bodyFollowing and self.savedCharRoot ~= nil and self.posX ~= nil and self.deps.moveBody ~= nil then
+        local by = math.max(yba_pilot.min_y + 4, self.posY - yba_pilot.body_depth)
+        pcall(self.deps.moveBody, self.savedCharRoot, self.posX, by, self.posZ)
+    end
 end
 
--- Restores server StandMorph attachments, PlatformStand, body WalkSpeed/JumpPower, collisions and CameraSubject.
+-- Safely brings body up (if underground), snaps stand back onto shoulder with zero velocity, THEN re-attaches AlignPosition.
+-- Prevents the TwoAttachment rubber-band impulse / fling death when turning Pilot off far from the body!
 function Pilot:deactivate()
     if not self.active and self.savedCharHum == nil and self.savedAlignPos == nil then
         return
     end
+    local wasFollowing = self.bodyFollowing
+    local lastX, lastY, lastZ = self.posX, self.posY, self.posZ
     self.active = false
+    self.bodyFollowing = false
 
-    -- Destroy client pilot movers first
+    -- 1. Destroy client pilot movers & unbind render/heartbeat loops first
     if self.deps.releaseStand ~= nil then
         pcall(self.deps.releaseStand)
     end
 
-    -- Re-attach stand to character shoulder
+    -- 2. If body was riding underground below the stand, lift it cleanly onto the stand's surface spot (+12 st)
+    local char = self.deps.getCharacter()
+    local charRoot = (char and char:FindFirstChild("HumanoidRootPart")) or self.savedCharRoot
+    if wasFollowing and charRoot ~= nil and lastX ~= nil and self.deps.moveBody ~= nil then
+        pcall(self.deps.moveBody, charRoot, lastX, lastY + 1, lastZ)
+    end
+
+    -- 3. Snap StandMorph right onto Character shoulder & zero both velocities BEFORE re-enabling server AlignPosition!
+    if self.savedStandRoot ~= nil and charRoot ~= nil and self.deps.snapStandToBody ~= nil then
+        pcall(self.deps.snapStandToBody, self.savedStandRoot, charRoot)
+    end
+
+    -- 4. Now safe to re-attach server AlignPosition / AlignOrientation at distance ~0 (zero fling impulse!)
     if self.savedAlignPos ~= nil or self.savedAlignOri ~= nil then
         if self.deps.restoreServerAlign ~= nil then
             pcall(self.deps.restoreServerAlign, self.savedAlignPos, self.savedAlignOri, self.savedStandAttach)
@@ -28390,17 +28444,15 @@ function Pilot:deactivate()
         end
     end
 
-    -- Restore StandMorph Humanoid.PlatformStand
+    -- 5. Restore StandMorph Humanoid.PlatformStand & part collisions
     if self.savedAnimHum ~= nil then
         pcall(function()
             self.savedAnimHum.PlatformStand = self.savedAnimPlatform == true
         end)
     end
-
-    -- Restore StandMorph part collisions
     setStandNoClip(self, self.savedMorph, false)
 
-    -- Restore character WalkSpeed / JumpPower / AutoRotate
+    -- 6. Restore character WalkSpeed / JumpPower / AutoRotate
     if self.savedCharHum ~= nil then
         pcall(function()
             if self.savedWalkSpeed ~= nil then
@@ -28415,11 +28467,10 @@ function Pilot:deactivate()
         end)
     end
 
-    -- Restore CameraSubject to character Humanoid (or previously saved subject)
+    -- 7. Restore CameraSubject to character Humanoid (or previously saved subject)
     local cam = self.deps.getCamera()
     if cam ~= nil then
         pcall(function()
-            local char = self.deps.getCharacter()
             local charHum = char and char:FindFirstChildOfClass("Humanoid") or nil
             if charHum ~= nil then
                 cam.CameraSubject = charHum
@@ -28435,6 +28486,7 @@ function Pilot:deactivate()
     self.savedStandRoot = nil
     self.savedAnimHum = nil
     self.savedAnimPlatform = nil
+    self.savedCharRoot = nil
     self.savedCharHum = nil
     self.savedWalkSpeed = nil
     self.savedJumpPower = nil
@@ -28459,10 +28511,7 @@ local function clampRange(tx, ty, tz, bodyX, bodyY, bodyZ, maxRange)
 end
 
 -- One per-frame step.
--- active: boolean (toggle on + key held)
--- forward/right/up: -1 / 0 / 1 from WASD + Space/Shift
--- camera: Camera CFrame (LookVector, RightVector)
--- opts: { mode = "Fly"|"Walk", speed = number, maxRange = number, noclip = bool }
+-- opts: { mode = "Fly"|"Walk", speed = number, maxRange = number, noclip = bool, followBody = bool }
 -- Returns true when pilot is currently controlling the stand.
 function Pilot:step(dt, active, forward, right, up, camera, opts)
     if not active then
@@ -28495,7 +28544,6 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
     local animHum = if isHumanoid(rawAnim) then rawAnim else nil
     local cam = self.deps.getCamera()
 
-    -- If stand was re-summoned (new StandMorph instance), cleanly re-capture state
     if self.active and self.savedMorph ~= morph then
         self:deactivate()
     end
@@ -28514,6 +28562,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         self.savedStandAttach = standAttach
         self.savedAlignPos = alignPos
         self.savedAlignOri = alignOri
+        self.savedCharRoot = charRoot
         self.savedCharHum = charHum
         if charHum ~= nil then
             self.savedWalkSpeed = charHum.WalkSpeed
@@ -28524,7 +28573,6 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
             self.savedCamSubject = cam.CameraSubject
         end
 
-        -- Initialize tracked logical position once (never read back physics-drifted standRoot.Position each frame!)
         local sp = standRoot.Position
         if sp ~= nil and (bodyY == nil or sp.Y >= bodyY - 25) then
             self.posX, self.posY, self.posZ = sp.X, sp.Y, sp.Z
@@ -28548,7 +28596,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end
     end
 
-    -- Disable StandMorph Humanoid ground-shoving physics (HipHeight=0 on non-pilot stands shoves LowerTorso into floor!)
+    -- Disable StandMorph Humanoid ground-shoving physics
     if animHum ~= nil then
         pcall(function()
             if animHum.PlatformStand ~= true then
@@ -28557,7 +28605,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end)
     end
 
-    -- Keep player body frozen every frame (YBA attacks modify WalkSpeed to 12/10/16 -> re-clamp to 0)
+    -- Keep player body frozen every frame
     if charHum ~= nil then
         if charHum.WalkSpeed ~= 0 then
             charHum.WalkSpeed = 0
@@ -28570,7 +28618,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end
     end
 
-    -- Keep camera focused on StandMorph.HumanoidRootPart (always a valid BasePart on every stand!)
+    -- Keep camera focused on StandMorph.HumanoidRootPart
     if cam ~= nil then
         pcall(function()
             if cam.CameraSubject ~= standRoot then
@@ -28582,10 +28630,11 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
     opts = opts or {}
     local mode = opts.mode or "Fly"
     local speed = tonumber(opts.speed) or 45
-    local maxRange = tonumber(opts.maxRange) or 120
+    local maxRange = tonumber(opts.maxRange) or 80
     local wantNoclip = opts.noclip ~= false
+    local followBody = opts.followBody == true
+    self.bodyFollowing = followBody
 
-    -- Horizontal look vector from camera
     local lookX, lookZ = 0, -1
     local rightX, rightZ = 1, 0
     if camera ~= nil and camera.LookVector ~= nil and camera.RightVector ~= nil then
@@ -28605,7 +28654,6 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
     local safeDt = if type(dt) == "number" and dt > 0 then math.min(dt, 0.1) else 0
 
     if mode == "Walk" then
-        -- Walk mode: integrate horizontal XZ + raycast ground height + Space jump arc; never falls through floor!
         setStandNoClip(self, morph, true)
         if forward ~= 0 or right ~= 0 then
             local dx = lookX * forward + rightX * right
@@ -28640,11 +28688,9 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
                 end
             end
         else
-            -- No floor below (edge/void): keep current Y instead of falling into void
             self.velY = 0
         end
     else
-        -- Fly mode: integrate full 3D position directly in Lua state (immune to Roblox gravity)
         setStandNoClip(self, morph, wantNoclip)
         self.velY = 0
         if forward ~= 0 or right ~= 0 or up ~= 0 then
@@ -28661,7 +28707,19 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         end
     end
 
-    self.posX, self.posY, self.posZ = clampRange(self.posX, self.posY, self.posZ, bodyX, bodyY, bodyZ, maxRange)
+    -- Keep above Roblox void kill plane
+    if self.posY < yba_pilot.min_y then
+        self.posY = yba_pilot.min_y
+    end
+
+    -- When body is NOT following, clamp stand within maxRange of stationary body
+    if not followBody then
+        self.posX, self.posY, self.posZ = clampRange(self.posX, self.posY, self.posZ, bodyX, bodyY, bodyZ, maxRange)
+    elseif charRoot ~= nil and self.deps.moveBody ~= nil then
+        -- Keep body safely hidden ~12 studs below stand so (Stand - Body) <= 12 st and ALL skills work at any range!
+        local by = math.max(yba_pilot.min_y + 4, self.posY - yba_pilot.body_depth)
+        pcall(self.deps.moveBody, charRoot, self.posX, by, self.posZ)
+    end
 
     if self.deps.holdStand ~= nil then
         pcall(self.deps.holdStand, standRoot, standAttach, self.posX, self.posY, self.posZ, self.yawX, self.yawZ)
