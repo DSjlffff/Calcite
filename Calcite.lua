@@ -3574,6 +3574,10 @@ local pairs = {
     ["Позиция в бою"] = "Combat position",
     ["Дистанция боя"] = "Combat distance",
     ["Использовать скиллы"] = "Use skills",
+    ["Пилот стенда"] = "Stand Pilot",
+    ["Режим пилота"] = "Pilot mode",
+    ["Макс. дальность (0 = без лимита)"] = "Max range (0 = unlimited)",
+    ["NoClip стенда (в Fly)"] = "Stand NoClip (in Fly)",
     [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st", [" с"] = " s",
 }
 local catalog = {}
@@ -7653,7 +7657,7 @@ function main.start(env)
         end)
     end
 
-    -- YBA runtime bridge: AutoFarm + Roam + Server Hop + Stack Check + Auto Stand/Shiny + Auto Storyline/Prestige + NPCs
+    -- YBA runtime bridge: AutoFarm + Roam + Server Hop + Stack Check + Auto Stand/Shiny + Auto Storyline/Prestige + Stand Pilot + NPCs
     handle._yba = yba_bridge.new({
         env = env,
         game = game,
@@ -7663,6 +7667,8 @@ function main.start(env)
         walker = walker,
         noclipper = noclipper,
         ui = ui,
+        userInputService = UserInputService,
+        focused = focused,
         warn = warn,
     })
 
@@ -8876,7 +8882,7 @@ local function syncKeyActive(opt)
 end
 
 -- Builds extended YBA UI controls outside menu.create to keep its Luau -O0 register count well below 200.
-local function addYbaControls(farmTab, farmGroup, itemsGroup, flyGroup, settings, deps, toggle, slider, Options, Toggles, ybaUi)
+local function addYbaControls(farmTab, farmGroup, itemsGroup, playerTab, flyGroup, settings, deps, toggle, slider, Options, Toggles, ybaUi)
     local allItemNames = item_kinds.allNames()
 
     -- Item ESP exact filter (optional whitelist; empty = categories)
@@ -8928,6 +8934,34 @@ local function addYbaControls(farmTab, farmGroup, itemsGroup, flyGroup, settings
 
     -- Fly NoClip option
     toggle(flyGroup, "FlyNoClip", "NoClip при полёте", settings.fly, "noclip")
+
+    -- Universal Stand Pilot (Player tab, right column)
+    ybaUi.ybaPilotGroup = playerTab:AddRightGroupbox("Пилот стенда")
+    ybaUi.ybaPilotGroup:AddToggle("YbaPilotEnabled", { Text = "Включено", Default = settings.ybaPilot.enabled }):AddKeyPicker("YbaPilotKey", {
+        Default = "P",
+        Mode = "Toggle",
+        Modes = { "Always", "Hold", "Toggle" },
+        NoUI = true,
+        Text = "Пилот стенда",
+    })
+    Toggles.YbaPilotEnabled:OnChanged(function()
+        settings.ybaPilot.enabled = Toggles.YbaPilotEnabled.Value
+    end)
+    local pilotModes = { "Fly", "Walk" }
+    ybaUi.ybaPilotGroup:AddDropdown("YbaPilotMode", {
+        Text = "Режим пилота",
+        Values = pilotModes,
+        Default = table.find(pilotModes, settings.ybaPilot.mode) or 1,
+    })
+    Options.YbaPilotMode:OnChanged(function()
+        settings.ybaPilot.mode = Options.YbaPilotMode.Value or "Fly"
+    end)
+    slider(ybaUi.ybaPilotGroup, "YbaPilotSpeed", "Скорость", settings.ybaPilot, "speed", 16, 200, " ст/с")
+    slider(ybaUi.ybaPilotGroup, "YbaPilotRange", "Макс. дальность (0 = без лимита)", settings.ybaPilot, "maxRange", 0, 300, " ст")
+    toggle(ybaUi.ybaPilotGroup, "YbaPilotNoClip", "NoClip стенда (в Fly)", settings.ybaPilot, "noclip")
+    ybaUi.ybaPilotGroup:AddLabel("Работает на любом стенде: отцепляет StandMorph, переключает камеру на стенд и " ..
+        "удерживает тело на месте. Fly — WASD + Пробел/Shift; Walk — ходьба и прыжок как у родного пилота. " ..
+        "ПКМ по «Включено» — клавиша и режим.", true)
 
     -- Auto Stand / Auto Shiny groupbox (right column of AutoFarm)
     ybaUi.ybaStandGroup = farmTab:AddRightGroupbox("Auto Stand / Shiny")
@@ -9775,7 +9809,7 @@ function menu.create(deps)
     flyGroup:AddLabel("WASD + Пробел (вверх) + ЛевыйShift (вниз). Направление по камере. Та же техника что и у " ..
         "глайдера автофарма: прямая установка CFrame каждый кадр. ПКМ по «Включено» — назначить клавишу и режим " ..
         "(всегда/удерживать/переключать).", true)
-    addYbaControls(farmTab, farmGroup, itemsGroup, flyGroup, settings, deps, toggle, slider, Options, Toggles, soFarm)
+    addYbaControls(farmTab, farmGroup, itemsGroup, playerTab, flyGroup, settings, deps, toggle, slider, Options, Toggles, soFarm)
 
     -- NoClip: CanCollide=false на всех BaseParts персонажа каждый кадр (noclip.lua). Town-only
     local noclipGroup = playerTab:AddRightGroupbox("NoClip")
@@ -9858,10 +9892,13 @@ function menu.create(deps)
         aimTab:SetVisible(modes.has(mode, "Aim"))
         hitboxTab:SetVisible(modes.has(mode, "Aim"))
         playerTab:SetVisible(modes.has(mode, "Bhop") or modes.has(mode, "Fly") or modes.has(mode, "NoClip")
-            or modes.has(mode, "CharMove"))
+            or modes.has(mode, "CharMove") or modes.has(mode, "YbaPilot"))
         bhopGroup:SetVisible(modes.has(mode, "Bhop"))
         flyGroup:SetVisible(modes.has(mode, "Fly"))
         noclipGroup:SetVisible(modes.has(mode, "NoClip"))
+        if soFarm.ybaPilotGroup ~= nil then
+            soFarm.ybaPilotGroup:SetVisible(modes.has(mode, "YbaPilot"))
+        end
         soFarm.charGroup:SetVisible(modes.has(mode, "CharMove"))
         -- Visuals-only группы: Fullbright и Crosshair теперь в visualsTab, видимы только в своих режимах
         fullbrightGroup:SetVisible(modes.has(mode, "Fullbright"))
@@ -10078,6 +10115,14 @@ function menu.create(deps)
         return ok and state == true
     end
 
+    -- whether the YBA Universal Stand Pilot key is active
+    function ui.ybaPilotHeld()
+        local ok, state = pcall(function()
+            return Options.YbaPilotKey:GetState()
+        end)
+        return ok and state == true
+    end
+
     function ui.walkSpeedActive()
         return syncKeyActive(Options.WalkSpeedKey)
     end
@@ -10103,6 +10148,9 @@ function menu.create(deps)
         end
         if settings.fly and settings.fly.enabled then
             table.insert(out, { id = "fly", name = translator:text("Полёт"), key = keyOf(Options.FlyKey), active = ui.flyHeld() })
+        end
+        if settings.ybaPilot and settings.ybaPilot.enabled then
+            table.insert(out, { id = "ybaPilot", name = translator:text("Пилот стенда"), key = keyOf(Options.YbaPilotKey), active = ui.ybaPilotHeld() })
         end
         if settings.aim.autoFire then
             local needsKey = settings.aim.autoFireNeedsKey
@@ -10237,7 +10285,7 @@ modes.choices = { "Auto", "Universal", "Yba", "Strike", "StealEgg", "Town", "Mvs
 local features = {
     Universal = { Players = true, Health = true, TeamCheck = true, Aim = true },
     -- no teams in this game
-    Yba = { Players = true, Health = true, Items = true, Statuses = true, Kit = true, TimeErase = true, AutoFarm = true, Fly = true, Npc = true, YbaStand = true, YbaStory = true },
+    Yba = { Players = true, Health = true, Items = true, Statuses = true, Kit = true, TimeErase = true, AutoFarm = true, Fly = true, Npc = true, YbaStand = true, YbaStory = true, YbaPilot = true },
     Strike = {
         Players = true, Health = true, TeamCheck = true, OwnCharacters = true, Ping = true, Weapon = true, LastSeen = true,
         Sounds = true, Grenades = true, Aim = true, Bhop = true, Spectators = true, Wallbang = true, AutoStop = true,
@@ -11667,6 +11715,14 @@ function settings.defaults(mode)
             distance = 6,
             autoSkills = true,
         },
+        -- YBA Universal Stand Pilot (yba_pilot.lua): lets any Stand enter Fly or Walk Pilot mode
+        ybaPilot = {
+            enabled = false,
+            mode = "Fly",           -- "Fly" | "Walk"
+            speed = 45,             -- studs/sec
+            maxRange = 120,         -- studs from body (0 = unlimited)
+            noclip = true,          -- Fly mode NoClip on StandMorph torso
+        },
         -- labels on the things the player can interact with (anything that shows a "press E" prompt)
         items = {
             enabled = false,
@@ -11743,6 +11799,7 @@ function settings.inEffectInto(out, s, mode)
     local standOutPriority = copyInto(reusing and e.standOutPriority or nil, s.standOutPriority)
     local ybaStand = copyInto(reusing and e.ybaStand or nil, s.ybaStand)
     local ybaStory = copyInto(reusing and e.ybaStory or nil, s.ybaStory)
+    local ybaPilot = copyInto(reusing and e.ybaPilot or nil, s.ybaPilot)
     local walkSpeed = copyInto(reusing and e.walkSpeed or nil, s.walkSpeed)
     local jumpPower = copyInto(reusing and e.jumpPower or nil, s.jumpPower)
     local watermark = copyInto(reusing and e.watermark or nil, s.watermark)
@@ -11788,6 +11845,7 @@ function settings.inEffectInto(out, s, mode)
     e.standOutPriority = standOutPriority
     e.ybaStand = ybaStand
     e.ybaStory = ybaStory
+    e.ybaPilot = ybaPilot
     e.walkSpeed = walkSpeed
     e.jumpPower = jumpPower
     e.watermark = watermark
@@ -11810,6 +11868,9 @@ function settings.inEffectInto(out, s, mode)
     if not modes.has(mode, "YbaStory") then
         e.ybaStory.enabled = false
         e.ybaStory.autoPrestige = false
+    end
+    if not modes.has(mode, "YbaPilot") then
+        e.ybaPilot.enabled = false
     end
     if not modes.has(mode, "Steal") then
         e.steal.enabled = false
@@ -26996,6 +27057,7 @@ local item_kinds = require("./item_kinds")
 local yba_roam = require("./yba_roam")
 local yba_roller = require("./yba_roller")
 local yba_story = require("./yba_story")
+local yba_pilot = require("./yba_pilot")
 
 local yba_bridge = {}
 
@@ -27051,6 +27113,8 @@ function yba_bridge.new(ctx)
     local walker = ctx.walker
     local noclipper = ctx.noclipper
     local ui = ctx.ui
+    local userInputService = ctx.userInputService
+    local focusedFn = ctx.focused
     local warnFn = ctx.warn or function() end
 
     local state = {
@@ -27059,6 +27123,7 @@ function yba_bridge.new(ctx)
         antiAfkConn = nil,
         hopping = false,
         lastWalk = nil,
+        lastPilot = nil,
         invCounts = {},
         invAt = -math.huge,
         notifiedRare = {},          -- prompt/model -> true
@@ -27771,11 +27836,70 @@ function yba_bridge.new(ctx)
         ui.notify("Calcite", "Ошибка Auto Storyline, остановлен. Подробности в консоли.")
     end)
 
+    -- Universal Stand Pilot controller (yba_pilot.lua)
+    local pilot = yba_pilot.new({
+        getCharacter = function()
+            return localPlayer.Character
+        end,
+        getStandMorph = function()
+            local ch = localPlayer.Character
+            return ch and ch:FindFirstChild("StandMorph") or nil
+        end,
+        getCamera = function()
+            return workspace.CurrentCamera
+        end,
+        setStandCFrame = function(root, x, y, z, yawX, yawZ)
+            if root == nil then
+                return
+            end
+            local pos = env.Vector3.new(x, y, z)
+            if env.CFrame.lookAt ~= nil and type(yawX) == "number" and type(yawZ) == "number" then
+                root.CFrame = env.CFrame.lookAt(pos, env.Vector3.new(x + yawX, y, z + yawZ))
+            else
+                root.CFrame = env.CFrame.new(x, y, z)
+            end
+            root.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
+        end,
+        moveStandHumanoid = function(hum, dx, dz, speed, jump)
+            if hum == nil then
+                return
+            end
+            hum.WalkSpeed = speed
+            hum:Move(env.Vector3.new(dx, 0, dz), false)
+            if jump then
+                hum.Jump = true
+            end
+        end,
+    })
+
+    local pilotGuard = guard.new(function(now, s, wantPilot)
+        local dt = if state.lastPilot == nil then 1 / 60 else math.max(0, math.min(0.1, now - state.lastPilot))
+        state.lastPilot = now
+        local forward, right, up = 0, 0, 0
+        local allowInput = wantPilot and userInputService ~= nil
+            and (ui.menuOpen == nil or not ui.menuOpen())
+            and (focusedFn == nil or focusedFn())
+            and (userInputService.GetFocusedTextBox == nil or userInputService:GetFocusedTextBox() == nil)
+        if allowInput then
+            local KC = env.Enum.KeyCode
+            local function down(k) return userInputService:IsKeyDown(k) end
+            forward = (if down(KC.W) then 1 else 0) - (if down(KC.S) then 1 else 0)
+            right = (if down(KC.D) then 1 else 0) - (if down(KC.A) then 1 else 0)
+            up = (if down(KC.Space) then 1 else 0) - (if down(KC.LeftShift) then 1 else 0)
+        end
+        local cam = workspace.CurrentCamera
+        pilot:step(dt, wantPilot, forward, right, up, cam and cam.CFrame or nil, s.ybaPilot)
+    end, function(message)
+        pcall(function() pilot:deactivate() end)
+        warnFn("Calcite: Stand Pilot stopped after an error\n" .. tostring(message))
+    end)
+
     local bridge = {
         farm = farm,
         roam = roam,
         roller = roller,
         story = story,
+        pilot = pilot,
     }
 
     function bridge.callNpc(dialogueValue, modelName)
@@ -27806,6 +27930,9 @@ function yba_bridge.new(ctx)
             if farm.state ~= "idle" then
                 farm:stop()
             end
+            if pilot.active then
+                pilot:deactivate()
+            end
             if state.wasAutoNoclip and noclipper ~= nil and not (s.noclip ~= nil and s.noclip.enabled) then
                 noclipper:step(false)
                 state.wasAutoNoclip = false
@@ -27819,6 +27946,15 @@ function yba_bridge.new(ctx)
         local standOn = s.ybaStand ~= nil and s.ybaStand.enabled == true
         local storyOn = s.ybaStory ~= nil and (s.ybaStory.enabled == true or s.ybaStory.autoPrestige == true)
         local farmOn = s.farm ~= nil and s.farm.enabled == true and itemsOn
+        local wantPilot = s.ybaPilot ~= nil and s.ybaPilot.enabled == true
+            and (ui.ybaPilotHeld == nil or ui.ybaPilotHeld())
+
+        if wantPilot or pilot.active then
+            pilotGuard.run(now, s, wantPilot)
+        else
+            state.lastPilot = nil
+        end
+        local manualMove = flyActive or pilot.active
 
         if farmOn or standOn or storyOn then
             ensureAntiAfk()
@@ -27831,24 +27967,24 @@ function yba_bridge.new(ctx)
             roller:stop()
         end
 
-        -- Manual Fly pauses automated movement (AutoStory / AutoFarm) so they never fight over CFrame
+        -- Manual Fly or Stand Pilot pauses automated movement (AutoStory / AutoFarm) so they never fight over CFrame
         local storyMoving = false
-        if storyOn and not flyActive then
+        if storyOn and not manualMove then
             storyGuard.run(now, s)
             storyMoving = story.activeMode == "story" or story.activeMode == "grind"
         elseif not storyOn and story.activeMode ~= "idle" then
             story:stop()
         end
 
-        -- AutoFarm yields while manual Fly or active AutoStory combat owns movement
-        if farmOn and not flyActive and not storyMoving then
+        -- AutoFarm yields while manual Fly, Stand Pilot, or active AutoStory combat owns movement
+        if farmOn and not manualMove and not storyMoving then
             farmGuard.run(now, s, items, haveLocal, localX, localY, localZ)
         elseif farm.state ~= "idle" then
             farm:stop()
         end
 
         -- Auto NoClip while YBA glider / combat / fly is moving the character
-        local wantAutoNoclip = (farmOn and not flyActive and not storyMoving)
+        local wantAutoNoclip = (farmOn and not manualMove and not storyMoving)
             or storyMoving
             or (flyActive and s.fly ~= nil and s.fly.noclip == true)
         if noclipper ~= nil and not (s.noclip ~= nil and s.noclip.enabled) then
@@ -27866,6 +28002,7 @@ function yba_bridge.new(ctx)
         pcall(function() farm:stop() end)
         pcall(function() roller:stop() end)
         pcall(function() story:stop() end)
+        pcall(function() pilot:deactivate() end)
         if state.wasAutoNoclip and noclipper ~= nil then
             pcall(function() noclipper:step(false) end)
             state.wasAutoNoclip = false
@@ -27964,6 +28101,323 @@ return {
         { label = "Jesus (ивент)",      dialogue = "Jesus" },
     }},
 }
+end
+
+__modules["yba_pilot"] = function(require)
+-- Universal Stand Pilot for YBA: lets any Stand enter Pilot mode (Fly or Walk) without requiring a native Pilot skill.
+-- Based on tools/yba_pilot_probe.txt (live StandMorph dump):
+--   - StandMorph.HumanoidRootPart.StandAttach holds AlignPosition & AlignOrientation (Att0=StandAttach, Att1=Char.HRP.StandAttach)
+--   - Native Pilot clears AlignPosition.Attachment0 = nil & AlignOrientation.Attachment0 = nil, sets CameraSubject to
+--     StandMorph.AnimationController (which is a Humanoid), and sets Character.Humanoid.WalkSpeed = 0
+--   - UpperTorso and LowerTorso have CanCollide = true while all other StandMorph parts are CanCollide = false
+-- Pure logic over injected deps; checked by tests/yba_pilot_test.lua.
+local yba_pilot = {}
+
+local Pilot = {}
+Pilot.__index = Pilot
+
+-- deps:
+--   getCharacter() -> Model | nil
+--   getStandMorph() -> Model | nil             Character:FindFirstChild("StandMorph")
+--   getCamera() -> Camera | nil
+--   setStandCFrame(root, x, y, z, yawX, yawZ)  sets root.CFrame at (x,y,z) facing horizontal (yawX, yawZ) & zeroes velocity
+--   moveStandHumanoid(hum, dx, dz, speed, jump) drives StandMorph.AnimationController in Walk mode
+function yba_pilot.new(deps)
+    return setmetatable({
+        deps = deps,
+        active = false,
+        savedMorph = nil,
+        savedCharHum = nil,
+        savedWalkSpeed = nil,
+        savedJumpPower = nil,
+        savedAutoRotate = nil,
+        savedCamSubject = nil,
+        savedStandAttach = nil,
+        savedAlignPos = nil,
+        savedAlignOri = nil,
+        savedCollide = {},      -- part -> original CanCollide boolean
+    }, Pilot)
+end
+
+local function findStandAttachments(morph)
+    if morph == nil then
+        return nil, nil, nil, nil
+    end
+    local standRoot = morph:FindFirstChild("HumanoidRootPart")
+    if standRoot == nil then
+        return nil, nil, nil, nil
+    end
+    local standAttach = standRoot:FindFirstChild("StandAttach")
+    local alignPos = standAttach and standAttach:FindFirstChildOfClass("AlignPosition") or standRoot:FindFirstChildOfClass("AlignPosition")
+    local alignOri = standAttach and standAttach:FindFirstChildOfClass("AlignOrientation") or standRoot:FindFirstChildOfClass("AlignOrientation")
+    return standRoot, standAttach, alignPos, alignOri
+end
+
+local function setStandNoClip(self, morph, enabled)
+    if enabled then
+        for _, partName in { "UpperTorso", "LowerTorso", "HumanoidRootPart", "Head" } do
+            local part = morph:FindFirstChild(partName)
+            if part ~= nil and part.CanCollide == true then
+                if self.savedCollide[part] == nil then
+                    self.savedCollide[part] = true
+                end
+                part.CanCollide = false
+            end
+        end
+    else
+        for part, orig in self.savedCollide do
+            pcall(function()
+                part.CanCollide = orig
+            end)
+        end
+        table.clear(self.savedCollide)
+    end
+end
+
+-- Restores StandMorph attachments, body WalkSpeed/JumpPower, collisions and CameraSubject.
+function Pilot:deactivate()
+    if not self.active and self.savedCharHum == nil and self.savedAlignPos == nil then
+        return
+    end
+    self.active = false
+
+    -- Re-attach stand to character shoulder
+    if self.savedAlignPos ~= nil and self.savedStandAttach ~= nil then
+        pcall(function()
+            self.savedAlignPos.Attachment0 = self.savedStandAttach
+            self.savedAlignPos.Enabled = true
+        end)
+    end
+    if self.savedAlignOri ~= nil and self.savedStandAttach ~= nil then
+        pcall(function()
+            self.savedAlignOri.Attachment0 = self.savedStandAttach
+            self.savedAlignOri.Enabled = true
+        end)
+    end
+
+    -- Restore StandMorph part collisions
+    setStandNoClip(self, self.savedMorph, false)
+
+    -- Restore character WalkSpeed / JumpPower / AutoRotate
+    if self.savedCharHum ~= nil then
+        pcall(function()
+            if self.savedWalkSpeed ~= nil then
+                self.savedCharHum.WalkSpeed = if self.savedWalkSpeed > 0 then self.savedWalkSpeed else 16
+            end
+            if self.savedJumpPower ~= nil then
+                self.savedCharHum.JumpPower = self.savedJumpPower
+            end
+            if self.savedAutoRotate ~= nil then
+                self.savedCharHum.AutoRotate = self.savedAutoRotate
+            end
+        end)
+    end
+
+    -- Restore CameraSubject to character Humanoid (or previously saved subject)
+    local cam = self.deps.getCamera()
+    if cam ~= nil then
+        pcall(function()
+            local char = self.deps.getCharacter()
+            local charHum = char and char:FindFirstChildOfClass("Humanoid") or nil
+            if charHum ~= nil then
+                cam.CameraSubject = charHum
+            elseif self.savedCamSubject ~= nil then
+                cam.CameraSubject = self.savedCamSubject
+            end
+        end)
+    end
+
+    self.savedMorph = nil
+    self.savedCharHum = nil
+    self.savedWalkSpeed = nil
+    self.savedJumpPower = nil
+    self.savedAutoRotate = nil
+    self.savedCamSubject = nil
+    self.savedStandAttach = nil
+    self.savedAlignPos = nil
+    self.savedAlignOri = nil
+end
+
+local function clampRange(tx, ty, tz, bodyX, bodyY, bodyZ, maxRange)
+    if type(maxRange) ~= "number" or maxRange <= 0 or bodyX == nil then
+        return tx, ty, tz
+    end
+    local dx, dy, dz = tx - bodyX, ty - bodyY, tz - bodyZ
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > maxRange and dist > 0 then
+        local scale = maxRange / dist
+        return bodyX + dx * scale, bodyY + dy * scale, bodyZ + dz * scale
+    end
+    return tx, ty, tz
+end
+
+-- One per-frame step.
+-- active: boolean (toggle on + key held)
+-- forward/right/up: -1 / 0 / 1 from WASD + Space/Shift
+-- camera: Camera CFrame (LookVector, RightVector)
+-- opts: { mode = "Fly"|"Walk", speed = number, maxRange = number, noclip = bool }
+-- Returns true when pilot is currently controlling the stand.
+function Pilot:step(dt, active, forward, right, up, camera, opts)
+    if not active then
+        if self.active then
+            self:deactivate()
+        end
+        return false
+    end
+
+    local char = self.deps.getCharacter()
+    local morph = self.deps.getStandMorph()
+    if char == nil or morph == nil then
+        if self.active then
+            self:deactivate()
+        end
+        return false
+    end
+
+    local standRoot, standAttach, alignPos, alignOri = findStandAttachments(morph)
+    if standRoot == nil then
+        if self.active then
+            self:deactivate()
+        end
+        return false
+    end
+
+    local charHum = char:FindFirstChildOfClass("Humanoid")
+    local charRoot = char:FindFirstChild("HumanoidRootPart")
+    local animCtrl = morph:FindFirstChild("AnimationController") or morph:FindFirstChildOfClass("Humanoid")
+    local cam = self.deps.getCamera()
+
+    -- If stand was re-summoned (new StandMorph instance), cleanly re-capture state
+    if self.active and self.savedMorph ~= morph then
+        self:deactivate()
+    end
+
+    if not self.active then
+        self.active = true
+        self.savedMorph = morph
+        self.savedStandAttach = standAttach
+        self.savedAlignPos = alignPos
+        self.savedAlignOri = alignOri
+        self.savedCharHum = charHum
+        if charHum ~= nil then
+            self.savedWalkSpeed = charHum.WalkSpeed
+            self.savedJumpPower = charHum.JumpPower
+            self.savedAutoRotate = charHum.AutoRotate
+        end
+        if cam ~= nil then
+            self.savedCamSubject = cam.CameraSubject
+        end
+    end
+
+    -- Keep StandMorph detached from Character.HRP.StandAttach every frame (resists skill re-attach)
+    if alignPos ~= nil and alignPos.Attachment0 ~= nil then
+        alignPos.Attachment0 = nil
+    end
+    if alignOri ~= nil and alignOri.Attachment0 ~= nil then
+        alignOri.Attachment0 = nil
+    end
+
+    -- Keep player body frozen every frame (YBA attacks modify WalkSpeed to 12/10/16 -> re-clamp to 0)
+    if charHum ~= nil then
+        if charHum.WalkSpeed ~= 0 then
+            charHum.WalkSpeed = 0
+        end
+        if charHum.JumpPower ~= 0 then
+            charHum.JumpPower = 0
+        end
+        if charHum.AutoRotate ~= false then
+            charHum.AutoRotate = false
+        end
+    end
+
+    -- Keep camera focused on stand Humanoid (AnimationController), matching native Pilot
+    if cam ~= nil then
+        local desiredSubject = animCtrl or standRoot
+        if cam.CameraSubject ~= desiredSubject then
+            cam.CameraSubject = desiredSubject
+        end
+    end
+
+    opts = opts or {}
+    local mode = opts.mode or "Fly"
+    local speed = tonumber(opts.speed) or 45
+    local maxRange = tonumber(opts.maxRange) or 120
+    local wantNoclip = opts.noclip ~= false
+
+    -- Horizontal look vector from camera
+    local lookX, lookZ = 0, -1
+    local rightX, rightZ = 1, 0
+    if camera ~= nil and camera.LookVector ~= nil and camera.RightVector ~= nil then
+        local lx, lz = camera.LookVector.X, camera.LookVector.Z
+        local lmag = math.sqrt(lx * lx + lz * lz)
+        if lmag > 0.001 then
+            lookX, lookZ = lx / lmag, lz / lmag
+        end
+        local rx, rz = camera.RightVector.X, camera.RightVector.Z
+        local rmag = math.sqrt(rx * rx + rz * rz)
+        if rmag > 0.001 then
+            rightX, rightZ = rx / rmag, rz / rmag
+        end
+    end
+
+    local bodyX, bodyY, bodyZ = nil, nil, nil
+    if charRoot ~= nil and charRoot.Position ~= nil then
+        bodyX, bodyY, bodyZ = charRoot.Position.X, charRoot.Position.Y, charRoot.Position.Z
+    end
+
+    -- Walk mode: uses native StandMorph.AnimationController Humanoid:Move + Jump
+    if mode == "Walk" and animCtrl ~= nil and self.deps.moveStandHumanoid ~= nil then
+        setStandNoClip(self, morph, false)
+        local dx = lookX * forward + rightX * right
+        local dz = lookZ * forward + rightZ * right
+        local mag = math.sqrt(dx * dx + dz * dz)
+        if mag > 0.001 then
+            dx, dz = dx / mag, dz / mag
+        else
+            dx, dz = 0, 0
+        end
+
+        -- Range clamp in Walk mode: if stand wandered past maxRange, gently pull back to boundary
+        if maxRange > 0 and bodyX ~= nil and standRoot.Position ~= nil then
+            local sx, sy, sz = standRoot.Position.X, standRoot.Position.Y, standRoot.Position.Z
+            local cx, cy, cz = clampRange(sx, sy, sz, bodyX, bodyY, bodyZ, maxRange)
+            if cx ~= sx or cy ~= sy or cz ~= sz then
+                self.deps.setStandCFrame(standRoot, cx, cy, cz, lookX, lookZ)
+            end
+        end
+
+        self.deps.moveStandHumanoid(animCtrl, dx, dz, speed, up > 0)
+        return true
+    end
+
+    -- Fly mode: CFrame steps relative to camera, facing camera yaw so attacks aim where you look
+    setStandNoClip(self, morph, wantNoclip)
+
+    local pos = standRoot.Position
+    if pos == nil or dt <= 0 then
+        return true
+    end
+
+    local nx, ny, nz = pos.X, pos.Y, pos.Z
+    if forward ~= 0 or right ~= 0 or up ~= 0 then
+        local dx = lookX * forward + rightX * right
+        local dz = lookZ * forward + rightZ * right
+        local dy = up
+        local mag = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if mag > 0.001 then
+            local stepDist = speed * dt / mag
+            nx += dx * stepDist
+            ny += dy * stepDist
+            nz += dz * stepDist
+        end
+    end
+
+    nx, ny, nz = clampRange(nx, ny, nz, bodyX, bodyY, bodyZ, maxRange)
+    self.deps.setStandCFrame(standRoot, nx, ny, nz, lookX, lookZ)
+    return true
+end
+
+return yba_pilot
 end
 
 __modules["yba_roam"] = function(require)
