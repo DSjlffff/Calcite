@@ -27898,16 +27898,30 @@ function yba_bridge.new(ctx)
                 end
             end)
         end,
-        restoreServerAlign = function(alignPos, alignOri, standAttach)
+        restoreServerAlign = function(alignPos, alignOri, standAttach, charRoot)
             pcall(function()
+                local charAttach = charRoot and charRoot:FindFirstChild("StandAttach") or nil
                 if alignPos ~= nil then
+                    alignPos.Mode = env.Enum.PositionAlignmentMode.TwoAttachment
                     alignPos.Attachment0 = standAttach
+                    if charAttach ~= nil then
+                        alignPos.Attachment1 = charAttach
+                    end
                     alignPos.Enabled = true
                 end
                 if alignOri ~= nil then
+                    alignOri.Mode = env.Enum.OrientationAlignmentMode.TwoAttachment
                     alignOri.Attachment0 = standAttach
+                    if charAttach ~= nil then
+                        alignOri.Attachment1 = charAttach
+                    end
                     alignOri.Enabled = true
                 end
+            end)
+        end,
+        resetStandHumanoid = function(animHum)
+            pcall(function()
+                animHum:ChangeState(env.Enum.HumanoidStateType.Running)
             end)
         end,
         holdStand = function(root, standAttach, x, y, z, yawX, yawZ)
@@ -27968,10 +27982,13 @@ function yba_bridge.new(ctx)
         snapStandToBody = function(standRoot, charRoot)
             pcall(function()
                 local charAttach = charRoot:FindFirstChild("StandAttach")
-                if charAttach ~= nil and charAttach.WorldCFrame ~= nil then
-                    standRoot.CFrame = charAttach.WorldCFrame
-                else
-                    standRoot.CFrame = charRoot.CFrame
+                -- Compute directly from charRoot.CFrame * offset (WorldCFrame can be stale right after moveBody!)
+                if charRoot.CFrame ~= nil then
+                    if charAttach ~= nil and charAttach.CFrame ~= nil then
+                        standRoot.CFrame = charRoot.CFrame * charAttach.CFrame
+                    else
+                        standRoot.CFrame = charRoot.CFrame * env.CFrame.new(-2, 0.6, 2.5)
+                    end
                 end
                 standRoot.AssemblyLinearVelocity = env.Vector3.new(0, 0, 0)
                 standRoot.AssemblyAngularVelocity = env.Vector3.new(0, 0, 0)
@@ -28371,6 +28388,22 @@ function yba_pilot.new(deps)
     }, Pilot)
 end
 
+local function findServerConstraint(container, className, ignoreName)
+    if container == nil then
+        return nil
+    end
+    local ok, children = pcall(function() return container:GetChildren() end)
+    if not ok or type(children) ~= "table" then
+        return nil
+    end
+    for _, c in children do
+        if c ~= nil and c.ClassName == className and c.Name ~= ignoreName then
+            return c
+        end
+    end
+    return nil
+end
+
 local function findStandAttachments(morph)
     if morph == nil then
         return nil, nil, nil, nil
@@ -28380,8 +28413,10 @@ local function findStandAttachments(morph)
         return nil, nil, nil, nil
     end
     local standAttach = standRoot:FindFirstChild("StandAttach")
-    local alignPos = standAttach and standAttach:FindFirstChildOfClass("AlignPosition") or standRoot:FindFirstChildOfClass("AlignPosition")
-    local alignOri = standAttach and standAttach:FindFirstChildOfClass("AlignOrientation") or standRoot:FindFirstChildOfClass("AlignOrientation")
+    local alignPos = findServerConstraint(standAttach, "AlignPosition", "CalcitePilotPos")
+        or findServerConstraint(standRoot, "AlignPosition", "CalcitePilotPos")
+    local alignOri = findServerConstraint(standAttach, "AlignOrientation", "CalcitePilotOri")
+        or findServerConstraint(standRoot, "AlignOrientation", "CalcitePilotOri")
     return standRoot, standAttach, alignPos, alignOri
 end
 
@@ -28473,7 +28508,7 @@ function Pilot:deactivate()
     -- 4. Now safe to re-attach server AlignPosition / AlignOrientation at distance ~0 (zero fling impulse!)
     if self.savedAlignPos ~= nil or self.savedAlignOri ~= nil then
         if self.deps.restoreServerAlign ~= nil then
-            pcall(self.deps.restoreServerAlign, self.savedAlignPos, self.savedAlignOri, self.savedStandAttach)
+            pcall(self.deps.restoreServerAlign, self.savedAlignPos, self.savedAlignOri, self.savedStandAttach, charRoot)
         else
             if self.savedAlignPos ~= nil and self.savedStandAttach ~= nil then
                 pcall(function()
@@ -28490,11 +28525,14 @@ function Pilot:deactivate()
         end
     end
 
-    -- 5. Restore StandMorph Humanoid.PlatformStand & part collisions
+    -- 5. Restore StandMorph Humanoid.PlatformStand (and reset Running state so stand doesn't stay curled) & collisions
     if self.savedAnimHum ~= nil then
         pcall(function()
             self.savedAnimHum.PlatformStand = self.savedAnimPlatform == true
         end)
+        if self.deps.resetStandHumanoid ~= nil then
+            pcall(self.deps.resetStandHumanoid, self.savedAnimHum)
+        end
     end
     setStandNoClip(self, self.savedMorph, false)
 
