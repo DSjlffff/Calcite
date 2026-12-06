@@ -27140,10 +27140,15 @@ function yba_bridge.new(ctx)
     }
 
     local roamParams = nil
+    local pilotRayParams = nil
     pcall(function()
         roamParams = env.RaycastParams.new()
         roamParams.FilterType = env.Enum.RaycastFilterType.Exclude
         roamParams.IgnoreWater = false
+        pilotRayParams = env.RaycastParams.new()
+        pilotRayParams.FilterType = env.Enum.RaycastFilterType.Exclude
+        pilotRayParams.IgnoreWater = true
+        pcall(function() pilotRayParams.RespectCanCollide = true end)
     end)
 
     -- Moves root preserving rotation (unless lookAt is given) and zeroes linear velocity
@@ -27987,16 +27992,41 @@ function yba_bridge.new(ctx)
             end)
         end,
         raycastGround = function(x, fromY, z)
-            if roamParams == nil then
+            local params = pilotRayParams or roamParams
+            if params == nil then
                 return nil
             end
+            local ignore = {}
             local character = localPlayer.Character
-            roamParams.FilterDescendantsInstances = character and { character } or {}
-            local ray = workspace:Raycast(env.Vector3.new(x, fromY, z), env.Vector3.new(0, -120, 0), roamParams)
-            if ray == nil then
-                return nil
+            if character ~= nil then table.insert(ignore, character) end
+            for _, folderName in { "Living", "Locations", "Dialogues", "Item_Spawns", "Effects", "Ignore", "FastTravel" } do
+                local f = workspace:FindFirstChild(folderName)
+                if f ~= nil then table.insert(ignore, f) end
             end
-            return ray.Position.Y
+            params.FilterDescendantsInstances = ignore
+
+            -- Step past any invisible / non-collidable trigger boxes so Walk mode only stands on real solid ground
+            local curY = fromY
+            for _ = 1, 6 do
+                local ray = workspace:Raycast(env.Vector3.new(x, curY, z), env.Vector3.new(0, -120, 0), params)
+                if ray == nil then
+                    return nil
+                end
+                local inst = ray.Instance
+                local solid = true
+                if inst ~= nil then
+                    pcall(function()
+                        if inst.CanCollide == false or (type(inst.Transparency) == "number" and inst.Transparency >= 0.98) then
+                            solid = false
+                        end
+                    end)
+                end
+                if solid then
+                    return ray.Position.Y
+                end
+                curY = ray.Position.Y - 0.15
+            end
+            return nil
         end,
     })
 
@@ -28668,7 +28698,8 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
 
         local groundY = nil
         if self.deps.raycastGround ~= nil then
-            groundY = self.deps.raycastGround(self.posX, self.posY + 4.5, self.posZ)
+            -- +2.2 studs: climbs stairs/curbs smoothly without snapping up onto tree branches or ceilings
+            groundY = self.deps.raycastGround(self.posX, self.posY + 2.2, self.posZ)
         end
         if groundY ~= nil then
             local floorY = groundY + yba_pilot.walk_height
