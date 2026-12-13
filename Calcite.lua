@@ -28345,7 +28345,7 @@ local yba_pilot = {}
 yba_pilot.walk_height = 2.6      -- studs above ground hit in Walk mode (matches StandMorph foot height)
 yba_pilot.jump_velocity = 52     -- studs/sec upward impulse on Space in Walk mode
 yba_pilot.gravity = 150          -- studs/sec^2 downward acceleration in Walk mode
-yba_pilot.min_y = -40            -- safe floor above Roblox FallenPartsDestroyHeight
+yba_pilot.min_y = -250           -- safe floor well below YBA water/sewers (~-45) and safely above Roblox void (-500)
 yba_pilot.body_depth = 12        -- studs below stand when followBody is enabled
 
 local Pilot = {}
@@ -28472,8 +28472,7 @@ function Pilot:enforceCameraAndHold()
         pcall(self.deps.holdStand, self.savedStandRoot, self.savedStandAttach, self.posX, self.posY, self.posZ, self.yawX, self.yawZ)
     end
     if self.bodyFollowing and self.savedCharRoot ~= nil and self.posX ~= nil and self.deps.moveBody ~= nil then
-        local by = math.max(yba_pilot.min_y + 4, self.posY - yba_pilot.body_depth)
-        pcall(self.deps.moveBody, self.savedCharRoot, self.posX, by, self.posZ)
+        pcall(self.deps.moveBody, self.savedCharRoot, self.posX, self.posY - yba_pilot.body_depth, self.posZ)
     end
 end
 
@@ -28787,8 +28786,7 @@ function Pilot:step(dt, active, forward, right, up, camera, opts)
         self.posX, self.posY, self.posZ = clampRange(self.posX, self.posY, self.posZ, bodyX, bodyY, bodyZ, maxRange)
     elseif charRoot ~= nil and self.deps.moveBody ~= nil then
         -- Keep body safely hidden ~12 studs below stand so (Stand - Body) <= 12 st and ALL skills work at any range!
-        local by = math.max(yba_pilot.min_y + 4, self.posY - yba_pilot.body_depth)
-        pcall(self.deps.moveBody, charRoot, self.posX, by, self.posZ)
+        pcall(self.deps.moveBody, charRoot, self.posX, self.posY - yba_pilot.body_depth, self.posZ)
     end
 
     if self.deps.holdStand ~= nil then
