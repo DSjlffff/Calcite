@@ -280,8 +280,6 @@ aim_math.max_step = 200         -- counts in one frame, whatever the error: a wr
 
 local min_gain = 0.02           -- counts for a pixel: the range a guess is kept in
 local max_gain = 50
-local learn_from = 3            -- counts: a smaller step tells too little about the game to learn from
-local learn_rate = 0.5          -- how far a guess moves to what was just seen: the target moves and the hand of the user too
 local on_point = 1              -- pixels: closer than this the mouse is left alone
 
 -- the share of the error removed in a frame that long: the same path whatever the frame rate
@@ -332,26 +330,6 @@ function aim_math.step(controller, ex, ey, speed, dt)
     if not (num.finite(ex) and num.finite(ey)) then
         aim_math.reset(controller)
         return 0, 0
-    end
-
-    -- what did the last step do: the point came shiftX, shiftY pixels closer for the counts that were sent
-    if controller.lastErrorX ~= nil then
-        local sentX, sentY = controller.lastMoveX, controller.lastMoveY
-        local sent = sentX * sentX + sentY * sentY
-
-        if sent >= learn_from * learn_from then
-            local shiftX = controller.lastErrorX - ex
-            local shiftY = controller.lastErrorY - ey
-            -- pixels a count, along the way the mouse was sent
-            local perCount = (shiftX * sentX + shiftY * sentY) / sent
-
-            -- a point that got further away although the mouse went after it is running faster than the aim: nothing
-            -- to learn from that
-            if perCount > 0 then
-                local seen = math.clamp(1 / perCount, min_gain, max_gain)
-                controller.gain = controller.gain * (seen / controller.gain) ^ learn_rate
-            end
-        end
     end
 
     if ex * ex + ey * ey < on_point * on_point then
