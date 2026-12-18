@@ -10263,7 +10263,7 @@ modes.choices = { "Auto", "Universal", "Yba", "Strike", "StealEgg", "Town", "Mvs
 -- jump the script knows how to press, see strike_move.lua; ShotHook is the hook on the ray of a shot (no spread,
 -- silent aim), for the game whose shooting code the script knows, see nospread.lua
 local features = {
-    Universal = { Players = true, Health = true, TeamCheck = true, Aim = true },
+    Universal = { Players = true, Health = true, TeamCheck = true, Aim = true, CharMove = true },
     -- no teams in this game
     Yba = { Players = true, Health = true, Items = true, Statuses = true, Kit = true, TimeErase = true, AutoFarm = true, Fly = true, Npc = true, YbaStand = true, YbaStory = true, YbaPilot = true },
     Strike = {
