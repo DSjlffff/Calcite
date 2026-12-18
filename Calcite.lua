@@ -153,8 +153,25 @@ function Aim:choose(targets, a, teamCheck, centerX, centerY)
             continue
         end
 
-        local candidate = { target = target, ex = choice.dx, ey = choice.dy, far = choice.far,
-            x = choice.x, y = choice.y, z = choice.z, zone = choice.zone,
+        local tx, ty, tz = choice.x, choice.y, choice.z
+        local ex, ey = choice.dx, choice.dy
+        if a.prediction and a.predictionMs ~= nil and a.predictionMs > 0 then
+            local vx, vy, vz = target.vx, target.vy, target.vz
+            if vx ~= nil and vy ~= nil and vz ~= nil and num.finite(vx) and num.finite(vy) and num.finite(vz)
+                and (vx ~= 0 or vy ~= 0 or vz ~= 0)
+            then
+                local lead = a.predictionMs * 0.001
+                local px, py, pz = tx + vx * lead, ty + vy * lead, tz + vz * lead
+                local sx, sy, visible = deps.project(px, py, pz)
+                if visible and num.finite(sx) and num.finite(sy) then
+                    tx, ty, tz = px, py, pz
+                    ex, ey = sx - centerX, sy - centerY
+                end
+            end
+        end
+
+        local candidate = { target = target, ex = ex, ey = ey, far = choice.far,
+            x = tx, y = ty, z = tz, zone = choice.zone,
             health = if target.haveHealth then target.healthFraction else 1 }
 
         if entry.kept then
@@ -3505,7 +3522,8 @@ local pairs = {
     ["Части тела"] = "Body parts", ["Голова"] = "Head", ["Грудь"] = "Chest", ["Живот"] = "Stomach",
     ["Руки"] = "Arms", ["Ноги"] = "Legs", ["Выбор точки"] = "Point selection",
     ["По списку"] = "By priority", ["Ближнюю"] = "Closest", ["Мультипоинты"] = "Multipoint",
-    ["До края"] = "Point radius", ["Авто-кража"] = "Auto collection", ["Зоны"] = "Areas",
+    ["До края"] = "Point radius", ["Предикт"] = "Prediction", ["Упреждение"] = "Lead time",
+    ["Авто-кража"] = "Auto collection", ["Зоны"] = "Areas",
     ["Автоопределять базу"] = "Detect own plot", ["Моя база (ручной)"] = "Own plot (manual)",
     ["Режим перемещения"] = "Movement mode", ["TP Up высота"] = "Teleport ascent height",
     ["TP Up задержка"] = "Ascent delay", ["TP задержка"] = "Travel delay", ["TP Down задержка"] = "Descent delay",
@@ -9529,6 +9547,8 @@ function menu.create(deps)
     slider(aimGroup, "AimRadius", "Круг", settings.aim, "radius", 20, 600, " px")
     toggle(aimGroup, "AimFullScreen", "Полный экран", settings.aim, "fullScreen")
     slider(aimGroup, "AimSpeed", "Скорость", settings.aim, "speed", 1, 40, "")
+    toggle(aimGroup, "AimPrediction", "Предикт", settings.aim, "prediction")
+    slider(aimGroup, "AimPredictionMs", "Упреждение", settings.aim, "predictionMs", 0, 500, " ms")
     slider(aimGroup, "AimMaxDistance", "Дальность", settings.aim, "maxDistance", 50, 2000)
     toggle(aimGroup, "AimShowFov", "Показывать круг", settings.aim, "showFov")
     toggle(aimGroup, "AimShowPoint", "Точка наведения", settings.aim, "showPoint")
@@ -11268,6 +11288,14 @@ function players.target(record, localTeam, haveLocal, localX, localY, localZ, no
     target.x = x
     target.y = y
     target.z = z
+    local vx, vy, vz = 0, 0, 0
+    local vel = root.AssemblyLinearVelocity or root.Velocity
+    if vel ~= nil and num.finite(vel.X) and num.finite(vel.Y) and num.finite(vel.Z) then
+        vx, vy, vz = vel.X, vel.Y, vel.Z
+    end
+    target.vx = vx
+    target.vy = vy
+    target.vz = vz
     target.haveHealth = haveHealth
     target.healthFraction = fraction
     -- games without teams leave both empty, nobody is a teammate there
@@ -11459,6 +11487,8 @@ function settings.defaults(mode)
             fullScreen = false,             -- любой враг на экране — валидная цель (круг не рисуется)
             showFov = true,                 -- draw that circle
             speed = 12,                     -- 1/s: the share of the error removed in a frame is 1 - exp(-speed * dt)
+            prediction = false,             -- lead moving targets by their velocity
+            predictionMs = 120,             -- milliseconds ahead to lead when prediction is on
             visibleOnly = true,             -- leave alone who is behind a wall
             skipProtected = true,           -- leave alone who cannot be hurt right now
             maxDistance = 500,              -- studs
