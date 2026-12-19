@@ -3575,6 +3575,9 @@ local pairs = {
     ["Макс. дальность (0 = без лимита)"] = "Max range (0 = unlimited)",
     ["NoClip стенда (в Fly)"] = "Stand NoClip (in Fly)",
     ["Тянуть тело под землёй (скиллы вдали)"] = "Follow body underground (long-range skills)",
+    ["Подсветка вышедших"] = "Highlight left players",
+    ["Цвет мигания"] = "Blink color",
+    ["Интервал мигания"] = "Blink interval",
     [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st", [" с"] = " s",
 }
 local catalog = {}
@@ -3632,6 +3635,7 @@ local help = {
     { "Рисует крестик", "Показывает прицел по центру экрана от первого лица.", "Show a centered crosshair in first person." },
     { "Ватермарка —", "FPS и пинг, активные клавиши и игровые уведомления.", "FPS and ping, active keybinds and game notifications." },
     { "Проходит туториал и сюжетную линию Part 9", "Проходит туториал и сюжетную линию Part 9 (P9_01..P9_47). Для баунти и прокачки уровня автоматически использует Auto Bounty и Farm Config.", "Runs the tutorial and Part 9 storyline (P9_01..P9_47). Automatically uses Auto Bounty and Farm Config for bounty and level steps." },
+    { "Мигающим цветом подсвечивает территории игроков", "Мигающим цветом подсвечивает территории игроков, вышедших из игры. Если игрок перезашёл или территорию захватили, подсветка снимается сама.", "Blinks territories of players who left the game. Automatically clears if they rejoin or lose their territory." },
 }
 for _, row in help do
     local entry = { ru = row[2], en = row[3] }
@@ -4457,6 +4461,7 @@ __modules["main"] = function(require)
 -- on stand-ins of all of it
 local aim = require("./aim")
 local fullbright = require("./fullbright")
+local roworld = require("./roworld")
 local town = require("./town")
 local mvs = require("./mvs")
 local hud = require("./hud")
@@ -4670,6 +4675,7 @@ function main.start(env)
         _soPrioOrder = {},
         _yba = nil,
         _charMove = { savedWs = nil, savedJp = nil, savedUseJp = nil, wasWs = false, wasJp = false, lastChar = nil },
+        _roWorld = roworld.new({ getgc = env.getgc }),
     }
 
     -- what the executor gives back for a connection is known from its documentation only: one that cannot be
@@ -5516,6 +5522,7 @@ function main.start(env)
 
         pcall(hud.destroy)
         pcall(fullbright.step, false, lighting)
+        pcall(function() if handle._roWorld ~= nil then handle._roWorld:cleanup() end end)
         -- NoClip: при выгрузке восстанавливаем коллизию, чтобы персонаж не остался невидимым для стен
         pcall(function() if noclipper ~= nil then noclipper:step(false) end end)
         -- Chams: при выгрузке убираем Highlight'ы со всех моделей, иначе зависнут поверх игроков
@@ -8315,6 +8322,11 @@ function main.start(env)
             fullbright.step(s.fullbright.enabled == true, lighting)
         end
 
+        -- RoWorld: мигающая подсветка территорий вышедших игроков
+        if handle._roWorld ~= nil then
+            handle._roWorld:step(now, s.roWorld)
+        end
+
         -- Player WalkSpeed / JumpPower: применяем каждый кадр пока включено, восстанавливаем при выключении;
         -- когда оба выключены и восстанавливать нечего — вообще не создаём pcall и не ищем Humanoid
         do
@@ -8861,8 +8873,8 @@ local orderLabels = { "Ближнего", "Слабого" }
 local pointLabels = { "По списку", "Ближнюю" }
 
 -- the list of the modes as the user reads it
-local choiceLabels = { "Авто", "Universal", "YBA", "Blox Strike", "Steal an Egg", "Town", "MVS", "Item Asylum", "Rivals", "Stand Out" }
-local choiceOf = { ["Авто"] = "Auto", ["Universal"] = "Universal", ["YBA"] = "Yba", ["Blox Strike"] = "Strike", ["Steal an Egg"] = "StealEgg", ["Town"] = "Town", ["MVS"] = "Mvs", ["Item Asylum"] = "ItemAsylum", ["Rivals"] = "Rivals", ["Stand Out"] = "StandOut" }
+local choiceLabels = { "Авто", "Universal", "YBA", "Blox Strike", "Steal an Egg", "Town", "MVS", "Item Asylum", "Rivals", "Stand Out", "RoWorld" }
+local choiceOf = { ["Авто"] = "Auto", ["Universal"] = "Universal", ["YBA"] = "Yba", ["Blox Strike"] = "Strike", ["Steal an Egg"] = "StealEgg", ["Town"] = "Town", ["MVS"] = "Mvs", ["Item Asylum"] = "ItemAsylum", ["Rivals"] = "Rivals", ["Stand Out"] = "StandOut", ["RoWorld"] = "RoWorld" }
 
 -- Для KeyPicker с SyncToggleState = true: в режиме Hold страхуем проверку GetState() каждый кадр
 -- (если окно потеряло фокус или открыт чат, Hold сразу отпускается), в Toggle / None решает сам тумблер
@@ -8876,6 +8888,17 @@ local function syncKeyActive(opt)
     end
     local okState, state = pcall(function() return opt:GetState() end)
     return okState and state == true
+end
+
+-- Builds RoWorld UI controls outside menu.create to keep its Luau -O0 register count well below 200.
+local function addRoWorldControls(visualsTab, settings, toggle, color, slider)
+    local group = visualsTab:AddLeftGroupbox("RoWorld")
+    color(toggle(group, "RoWorldBlink", "Подсветка вышедших", settings.roWorld, "enabled"),
+        "RoWorldBlinkColor", "Цвет мигания", settings.roWorld, "blinkColor")
+    slider(group, "RoWorldBlinkInterval", "Интервал мигания", settings.roWorld, "blinkInterval", 150, 2000, " мс")
+    group:AddLabel("Мигающим цветом подсвечивает территории игроков, вышедших из игры. " ..
+        "Если игрок перезашёл или территорию захватили, подсветка снимается сама.", true)
+    return group
 end
 
 -- Builds extended YBA UI controls outside menu.create to keep its Luau -O0 register count well below 200.
@@ -9855,6 +9878,9 @@ function menu.create(deps)
         "четырёх линий; отступ от центра — на сколько пикселей внутренний конец линии отступает от точки. " ..
         "Только от первого лица: при отдалённой камере крестик не рисуется.", true)
 
+    -- RoWorld: мигающая подсветка территорий вышедших игроков
+    soFarm.roWorldGroup = addRoWorldControls(visualsTab, settings, toggle, color, slider)
+
     -- HUD overlays: watermark и reload bar
     local hudGroup = settingsTab:AddLeftGroupbox("HUD")
     toggle(hudGroup, "Watermark", "Ватермарка (FPS/ping)", settings.watermark, "enabled")
@@ -9903,6 +9929,9 @@ function menu.create(deps)
         -- Visuals-only группы: Fullbright и Crosshair теперь в visualsTab, видимы только в своих режимах
         fullbrightGroup:SetVisible(modes.has(mode, "Fullbright"))
         crosshairGroup:SetVisible(modes.has(mode, "Crosshair"))
+        if soFarm.roWorldGroup ~= nil then
+            soFarm.roWorldGroup:SetVisible(modes.has(mode, "RoWorld"))
+        end
         weaponGroup:SetVisible(modes.has(mode, "ShotHook"))
         for feature, element in silentToggles do
             element:SetVisible(modes.has(mode, feature))
@@ -10263,8 +10292,11 @@ modes.rivals_universe = 6035872082
 -- Stand Out: open-world JoJo RPG/PvP (no Roblox Teams; Player.Data has Stand, SubAbility, Weapon)
 modes.standout_universe = 8172250815
 
+-- RoWorld: 2D map strategy (Airfront / RofrontMap); highlights territories of players who left the game
+modes.roworld_universe = 10768172922
+
 -- what the user can pick in the menu, in the order of the list there
-modes.choices = { "Auto", "Universal", "Yba", "Strike", "StealEgg", "Town", "Mvs", "ItemAsylum", "Rivals", "StandOut" }
+modes.choices = { "Auto", "Universal", "Yba", "Strike", "StealEgg", "Town", "Mvs", "ItemAsylum", "Rivals", "StandOut", "RoWorld" }
 
 -- AutoFarm is taking the items of the world one after another, for the game whose items the script knows (autofarm.lua);
 -- TimeErase is a mark on a player erasing time, whose model the game takes out of the world (King Crimson in YBA);
@@ -10303,6 +10335,8 @@ local features = {
     Rivals = { Players = true, Health = true, TeamCheck = true, Aim = true },
     -- Stand Out: без команд; ESP игроков + автоподбор + фарм мобов + авто-баунти + авто-квесты/сюжетка + авто-рейды + авто-сад + WalkSpeed/JumpPower
     StandOut = { Players = true, Health = true, StandOutInfo = true, StandOutPickup = true, StandOutMobs = true, StandOutBounty = true, StandOutQuests = true, StandOutRaid = true, StandOutGarden = true, CharMove = true },
+    -- RoWorld: 2D-карта в PlayerGui; мигающая подсветка территорий вышедших игроков
+    RoWorld = { RoWorld = true },
 }
 
 -- what a mode starts with set otherwise than the settings are written: fields of the table of settings.defaults
@@ -10349,6 +10383,10 @@ function modes.detect(universeId)
 
     if modes.standout_universe ~= 0 and universeId == modes.standout_universe then
         return "StandOut"
+    end
+
+    if universeId == modes.roworld_universe then
+        return "RoWorld"
     end
 
     return "Universal"
@@ -10400,6 +10438,10 @@ function modes.name(mode)
 
     if mode == "StandOut" then
         return "Stand Out"
+    end
+
+    if mode == "RoWorld" then
+        return "RoWorld"
     end
 
     return "Universal"
@@ -11434,6 +11476,308 @@ end
 return prompt_place
 end
 
+__modules["roworld"] = function(require)
+-- RoWorld: подсвечивает мигающим цветом территории игроков, вышедших из игры (owner.left / owner.gone)
+-- через живой MapSurface (палитры pal_fill / pal_border и repaint_owner).
+-- Чистая логика с инъекцией зависимостей, проверяется tests/roworld_test.lua.
+local roworld = {}
+
+local PAL_FIELDS = { "pal_fill", "pal_border", "pal_border_hi", "pal_border_ally", "pal_border_ally_hi" }
+local SCAN_COOLDOWN = 1.0
+
+local function clampByte(v)
+    local n = math.floor((tonumber(v) or 0) + 0.5)
+    if n < 0 then return 0 end
+    if n > 255 then return 255 end
+    return n
+end
+
+-- MapSurface хранит цвета в buffer как RGBA u32 (little-endian): R + G*256 + B*65536 + 0xFF000000
+function roworld.packRGBA(r, g, b)
+    local cr = clampByte(r)
+    local cg = clampByte(g)
+    local cb = clampByte(b)
+    return cr + cg * 256 + cb * 65536 + 4278190080
+end
+
+-- Контрастный цвет границы для мигания (осветлённый на 45% к белому)
+function roworld.borderRGBA(r, g, b)
+    local cr = clampByte(r)
+    local cg = clampByte(g)
+    local cb = clampByte(b)
+    local br = cr + math.floor((255 - cr) * 0.45)
+    local bg = cg + math.floor((255 - cg) * 0.45)
+    local bb = cb + math.floor((255 - cb) * 0.45)
+    return br + bg * 256 + bb * 65536 + 4278190080
+end
+
+-- Игрок считается вышедшим, пока он жив, владеет территорией и в реплике помечен left или gone.
+-- Если игрок перезашёл (left=false, gone=false) или его полностью захватили (alive=false / land==0),
+-- функция возвращает false и подсветка автоматически снимается.
+function roworld.isOwnerLeft(owner)
+    if type(owner) ~= "table" then return false end
+    if owner.alive ~= true then return false end
+    if (owner.land or 0) <= 0 then return false end
+    return owner.left == true or owner.gone == true
+end
+
+local function isSurfaceValid(s)
+    if type(s) ~= "table" then return false end
+    if rawget(s, "pal_fill") == nil or rawget(s, "pal_border") == nil then return false end
+    if rawget(s, "_bbox") == nil or rawget(s, "_shown") == nil then return false end
+    if s.ready ~= true or s.ok ~= true then return false end
+    local shown = s._shown
+    if type(shown) ~= "table" or type(shown.owners) ~= "table" then return false end
+    if type(s.repaint_owner) ~= "function" then return false end
+    return true
+end
+
+local function findSurface(getgcFn)
+    if type(getgcFn) ~= "function" then return nil end
+    local ok, list = pcall(getgcFn, true)
+    if not ok or type(list) ~= "table" then return nil end
+    for i = 1, #list do
+        local obj = list[i]
+        if isSurfaceValid(obj) then
+            return obj
+        end
+    end
+    return nil
+end
+
+local function readPalEntry(surface, ownerId)
+    local offset = ownerId * 4
+    local saved = {}
+    for i = 1, #PAL_FIELDS do
+        local field = PAL_FIELDS[i]
+        local buf = surface[field]
+        if buf ~= nil then
+            local okLen, len = pcall(buffer.len, buf)
+            if okLen and offset >= 0 and offset + 4 <= len then
+                saved[field] = buffer.readu32(buf, offset)
+            end
+        end
+    end
+    return saved
+end
+
+local function writePalValues(surface, ownerId, fillU32, borderU32)
+    local offset = ownerId * 4
+    for i = 1, #PAL_FIELDS do
+        local field = PAL_FIELDS[i]
+        local buf = surface[field]
+        if buf ~= nil then
+            local okLen, len = pcall(buffer.len, buf)
+            if okLen and offset >= 0 and offset + 4 <= len then
+                buffer.writeu32(buf, offset, field == "pal_fill" and fillU32 or borderU32)
+            end
+        end
+    end
+end
+
+local function restorePalValues(surface, ownerId, saved)
+    if saved == nil then return end
+    local offset = ownerId * 4
+    for field, val in pairs(saved) do
+        local buf = surface[field]
+        if buf ~= nil then
+            local okLen, len = pcall(buffer.len, buf)
+            if okLen and offset >= 0 and offset + 4 <= len then
+                buffer.writeu32(buf, offset, val)
+            end
+        end
+    end
+end
+
+function roworld.new(deps)
+    deps = deps or {}
+    local self = {
+        _getgc = deps.getgc,
+        _getSurface = deps.getSurface,
+        _surface = nil,
+        _shownRef = nil,
+        _lastScan = -100,
+        _lastToggle = -100,
+        _blinkOn = false,
+        _lastFill = nil,
+        _saved = {},      -- [ownerId] = { pal_fill = u32, ... }
+        _savedSkins = {}, -- [ownerId] = skinEntry
+        _active = {},     -- [ownerId] = boolean (сейчас покрашен в цвет мигания)
+        _hasModified = false,
+    }
+
+    local function resetTracking()
+        table.clear(self._saved)
+        table.clear(self._savedSkins)
+        table.clear(self._active)
+        self._blinkOn = false
+        self._lastToggle = -100
+        self._lastFill = nil
+        self._hasModified = false
+    end
+
+    local function restoreOwner(surface, ownerId)
+        local saved = self._saved[ownerId]
+        if saved ~= nil and surface ~= nil then
+            restorePalValues(surface, ownerId, saved)
+            local skins = surface._skins
+            if type(skins) == "table" and self._savedSkins[ownerId] ~= nil then
+                skins[ownerId] = self._savedSkins[ownerId]
+            end
+            if self._active[ownerId] then
+                pcall(surface.repaint_owner, surface, ownerId)
+            end
+        end
+        self._saved[ownerId] = nil
+        self._savedSkins[ownerId] = nil
+        self._active[ownerId] = nil
+    end
+
+    function self:restoreAll()
+        local surface = self._surface
+        if not isSurfaceValid(surface) then
+            resetTracking()
+            return
+        end
+        local ids = {}
+        for id in pairs(self._saved) do
+            table.insert(ids, id)
+        end
+        for i = 1, #ids do
+            restoreOwner(surface, ids[i])
+        end
+        resetTracking()
+    end
+
+    function self:cleanup()
+        self:restoreAll()
+        self._surface = nil
+        self._shownRef = nil
+        self._lastScan = -100
+    end
+
+    function self:step(now, cfg)
+        if cfg == nil or cfg.enabled ~= true then
+            if self._hasModified or next(self._saved) ~= nil then
+                self:restoreAll()
+            end
+            return 0
+        end
+
+        local surface = self._surface
+        if not isSurfaceValid(surface) then
+            if self._hasModified or next(self._saved) ~= nil then
+                resetTracking()
+            end
+            self._surface = nil
+            self._shownRef = nil
+            if self._getSurface ~= nil then
+                surface = self._getSurface()
+                if not isSurfaceValid(surface) then surface = nil end
+            elseif now - self._lastScan >= SCAN_COOLDOWN then
+                self._lastScan = now
+                surface = findSurface(self._getgc)
+            end
+            if surface == nil then return 0 end
+            self._surface = surface
+            self._shownRef = surface._shown
+        end
+
+        -- Новый матч: сбрасываем кэш старых ownerId без перерисовки
+        if surface._shown ~= self._shownRef then
+            resetTracking()
+            self._shownRef = surface._shown
+        end
+
+        local owners = surface._shown.owners
+        local bbox = surface._bbox
+        local leftIds = {}
+        local leftCount = 0
+        for id, owner in pairs(owners) do
+            if type(id) == "number" and id > 0 and roworld.isOwnerLeft(owner) and bbox[id] ~= nil then
+                leftIds[id] = true
+                leftCount = leftCount + 1
+            end
+        end
+
+        -- Снимаем подсветку с тех, кто вернулся в игру или потерял территорию
+        local toRestore = {}
+        for id in pairs(self._saved) do
+            if not leftIds[id] then
+                table.insert(toRestore, id)
+            end
+        end
+        for i = 1, #toRestore do
+            restoreOwner(surface, toRestore[i])
+        end
+
+        if leftCount == 0 then
+            self._blinkOn = false
+            self._hasModified = false
+            return 0
+        end
+
+        local intervalMs = tonumber(cfg.blinkInterval) or 500
+        if intervalMs < 150 then intervalMs = 150 end
+        if intervalMs > 3000 then intervalMs = 3000 end
+        local intervalS = intervalMs / 1000
+
+        local phaseChanged = false
+        if now - self._lastToggle >= intervalS then
+            self._blinkOn = not self._blinkOn
+            self._lastToggle = now
+            phaseChanged = true
+        end
+
+        local col = cfg.blinkColor or { 255, 50, 120 }
+        local fillU32 = roworld.packRGBA(col[1], col[2], col[3])
+        local borderU32 = roworld.borderRGBA(col[1], col[2], col[3])
+        local colorChanged = self._lastFill ~= nil and self._lastFill ~= fillU32
+        self._lastFill = fillU32
+
+        local skins = surface._skins
+        for id in pairs(leftIds) do
+            local isNew = false
+            if self._saved[id] == nil then
+                self._saved[id] = readPalEntry(surface, id)
+                if type(skins) == "table" and skins[id] ~= nil then
+                    self._savedSkins[id] = skins[id]
+                end
+                isNew = true
+            end
+
+            if phaseChanged or (self._blinkOn and (isNew or colorChanged)) then
+                if self._blinkOn then
+                    if type(skins) == "table" and skins[id] ~= nil then
+                        if self._savedSkins[id] == nil then
+                            self._savedSkins[id] = skins[id]
+                        end
+                        skins[id] = nil
+                    end
+                    writePalValues(surface, id, fillU32, borderU32)
+                    self._active[id] = true
+                    self._hasModified = true
+                    pcall(surface.repaint_owner, surface, id)
+                else
+                    restorePalValues(surface, id, self._saved[id])
+                    if type(skins) == "table" and self._savedSkins[id] ~= nil then
+                        skins[id] = self._savedSkins[id]
+                    end
+                    self._active[id] = false
+                    pcall(surface.repaint_owner, surface, id)
+                end
+            end
+        end
+
+        return leftCount
+    end
+
+    return self
+end
+
+return roworld
+end
+
 __modules["settings"] = function(require)
 -- everything the menu sets, and the same as it is in effect in a mode
 -- pure logic, checked by tests/settings_test.lua
@@ -11625,6 +11969,12 @@ function settings.defaults(mode)
             bounty = 6,
             mobs = 7,
         },
+        -- RoWorld: мигающая подсветка территорий вышедших игроков (roworld.lua)
+        roWorld = {
+            enabled = true,
+            blinkColor = { 255, 50, 120 },
+            blinkInterval = 500,          -- миллисекунды полупериода мигания (150..3000)
+        },
         -- Player WalkSpeed / JumpPower
         walkSpeed = {
             enabled = false,
@@ -11808,6 +12158,7 @@ function settings.inEffectInto(out, s, mode)
     local standOutRaid = copyInto(reusing and e.standOutRaid or nil, s.standOutRaid)
     local standOutGarden = copyInto(reusing and e.standOutGarden or nil, s.standOutGarden)
     local standOutPriority = copyInto(reusing and e.standOutPriority or nil, s.standOutPriority)
+    local roWorld = copyInto(reusing and e.roWorld or nil, s.roWorld)
     local ybaStand = copyInto(reusing and e.ybaStand or nil, s.ybaStand)
     local ybaStory = copyInto(reusing and e.ybaStory or nil, s.ybaStory)
     local ybaPilot = copyInto(reusing and e.ybaPilot or nil, s.ybaPilot)
@@ -11854,6 +12205,7 @@ function settings.inEffectInto(out, s, mode)
     e.standOutRaid = standOutRaid
     e.standOutGarden = standOutGarden
     e.standOutPriority = standOutPriority
+    e.roWorld = roWorld
     e.ybaStand = ybaStand
     e.ybaStory = ybaStory
     e.ybaPilot = ybaPilot
@@ -11997,6 +12349,9 @@ function settings.inEffectInto(out, s, mode)
     end
     if not modes.has(mode, "StandOutGarden") then
         e.standOutGarden.enabled = false
+    end
+    if not modes.has(mode, "RoWorld") then
+        e.roWorld.enabled = false
     end
     if not modes.has(mode, "CharMove") then
         e.walkSpeed.enabled = false
