@@ -9935,6 +9935,8 @@ function menu.create(deps)
     function ui.applyMode()
         local mode = modes.resolve(settings.modeChoice, deps.universeId)
 
+        espGroup:SetVisible(modes.has(mode, "Players"))
+        chamsGroup:SetVisible(modes.has(mode, "Players"))
         ybaGroup:SetVisible(modes.has(mode, "Statuses") or modes.has(mode, "Kit"))
         strikeGroup:SetVisible(modes.has(mode, "Ping") or modes.has(mode, "Weapon") or modes.has(mode, "LastSeen")
             or modes.has(mode, "Sounds") or modes.has(mode, "Grenades"))
