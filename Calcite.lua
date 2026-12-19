@@ -3578,6 +3578,10 @@ local pairs = {
     ["Подсветка вышедших"] = "Highlight left players",
     ["Цвет мигания"] = "Blink color",
     ["Интервал мигания"] = "Blink interval",
+    ["Радиусы вражеских ПВО"] = "Enemy SAM ranges",
+    ["Алерт о ракете на меня"] = "Incoming missile alert",
+    ["Топ-10 по доходу золота"] = "Gold income Top 10",
+    ["Активные союзы"] = "Active alliances",
     [" ст/с"] = " st/s", [" мс"] = " ms", [" ст"] = " st", [" с"] = " s",
 }
 local catalog = {}
@@ -3635,7 +3639,7 @@ local help = {
     { "Рисует крестик", "Показывает прицел по центру экрана от первого лица.", "Show a centered crosshair in first person." },
     { "Ватермарка —", "FPS и пинг, активные клавиши и игровые уведомления.", "FPS and ping, active keybinds and game notifications." },
     { "Проходит туториал и сюжетную линию Part 9", "Проходит туториал и сюжетную линию Part 9 (P9_01..P9_47). Для баунти и прокачки уровня автоматически использует Auto Bounty и Farm Config.", "Runs the tutorial and Part 9 storyline (P9_01..P9_47). Automatically uses Auto Bounty and Farm Config for bounty and level steps." },
-    { "Мигающим цветом подсвечивает территории игроков", "Мигающим цветом подсвечивает территории игроков, вышедших из игры. Если игрок перезашёл или территорию захватили, подсветка снимается сама.", "Blinks territories of players who left the game. Automatically clears if they rejoin or lose their territory." },
+    { "Мигающим цветом подсвечивает территории игроков", "Мигающим цветом подсвечивает территории игроков, вышедших из игры. Если игрок перезашёл или территорию захватили, подсветка снимается сама. Панели топа золота и союзов можно перетаскивать мышью.", "Blinks territories of players who left the game and clears automatically on rejoin or capture. Gold Top 10 and Alliances panels can be dragged." },
 }
 for _, row in help do
     local entry = { ru = row[2], en = row[3] }
@@ -4462,6 +4466,7 @@ __modules["main"] = function(require)
 local aim = require("./aim")
 local fullbright = require("./fullbright")
 local roworld = require("./roworld")
+local roworld_hud = require("./roworld_hud")
 local town = require("./town")
 local mvs = require("./mvs")
 local hud = require("./hud")
@@ -5521,6 +5526,7 @@ function main.start(env)
         end
 
         pcall(hud.destroy)
+        pcall(roworld_hud.destroy)
         pcall(fullbright.step, false, lighting)
         pcall(function() if handle._roWorld ~= nil then handle._roWorld:cleanup() end end)
         -- NoClip: при выгрузке восстанавливаем коллизию, чтобы персонаж не остался невидимым для стен
@@ -5865,6 +5871,7 @@ function main.start(env)
         Font = env.Font,
         Vector2 = env.Vector2,
     })
+    roworld_hud.setup(env)
 
     -- a click of the left button: the silent aim of MVS shoots (один GunKill поверх родного fire+showBeam),
     -- the reload bar starts. Town silent aim стоит отдельным хуком на workspace.Raycast (town.start),
@@ -8322,9 +8329,21 @@ function main.start(env)
             fullbright.step(s.fullbright.enabled == true, lighting)
         end
 
-        -- RoWorld: мигающая подсветка территорий вышедших игроков
+        -- RoWorld: подсветка вышедших, радиусы вражеских ПВО, алерт ракет, топ золота и союзы
         if handle._roWorld ~= nil then
-            handle._roWorld:step(now, s.roWorld)
+            local _, rwSnap = handle._roWorld:step(now, s.roWorld)
+            local lang = settings.interface and settings.interface.language or "ru"
+            roworld_hud.step(now, s.roWorld, rwSnap, lang, overlayHidden)
+            if rwSnap ~= nil and rwSnap.newMissiles ~= nil and #rwSnap.newMissiles > 0 then
+                for i = 1, #rwSnap.newMissiles do
+                    local m = rwSnap.newMissiles[i]
+                    local wName = roworld.weaponName(m.kind, lang)
+                    local msg = lang == "en"
+                        and string.format("INCOMING %s from %s (%.1fs)!", wName, m.ownerName, m.eta)
+                        or string.format("РАКЕТА НА ТЕБЯ: %s от %s (%.1fс)!", wName, m.ownerName, m.eta)
+                    pcall(ui.notify, msg, 5)
+                end
+            end
         end
 
         -- Player WalkSpeed / JumpPower: применяем каждый кадр пока включено, восстанавливаем при выключении;
@@ -8896,8 +8915,13 @@ local function addRoWorldControls(visualsTab, settings, toggle, color, slider)
     color(toggle(group, "RoWorldBlink", "Подсветка вышедших", settings.roWorld, "enabled"),
         "RoWorldBlinkColor", "Цвет мигания", settings.roWorld, "blinkColor")
     slider(group, "RoWorldBlinkInterval", "Интервал мигания", settings.roWorld, "blinkInterval", 150, 2000, " мс")
+    toggle(group, "RoWorldBatteryRanges", "Радиусы вражеских ПВО", settings.roWorld, "batteryRanges")
+    toggle(group, "RoWorldMissileAlert", "Алерт о ракете на меня", settings.roWorld, "missileAlert")
+    toggle(group, "RoWorldGoldTop", "Топ-10 по доходу золота", settings.roWorld, "goldTop")
+    toggle(group, "RoWorldAlliances", "Активные союзы", settings.roWorld, "alliances")
     group:AddLabel("Мигающим цветом подсвечивает территории игроков, вышедших из игры. " ..
-        "Если игрок перезашёл или территорию захватили, подсветка снимается сама.", true)
+        "Если игрок перезашёл или территорию захватили, подсветка снимается сама. " ..
+        "Панели топа золота и союзов можно перетаскивать мышью.", true)
     return group
 end
 
@@ -11477,13 +11501,28 @@ return prompt_place
 end
 
 __modules["roworld"] = function(require)
--- RoWorld: подсвечивает мигающим цветом территории игроков, вышедших из игры (owner.left / owner.gone)
--- через живой MapSurface (палитры pal_fill / pal_border и repaint_owner).
+-- RoWorld:
+--   1. Мигающая подсветка территорий вышедших игроков (owner.left / owner.gone) через MapSurface.
+--   2. Постоянное отображение радиусов вражеских ПВО через нативный RangeLayer (mode = "nuke_aim").
+--   3. Детект ракет, летящих в локального игрока (shown.flights -> target / ownerAt(to)).
+--   4. Сбор топа по доходу золота (gold + income) и списка активных союзов (shown.alliances).
 -- Чистая логика с инъекцией зависимостей, проверяется tests/roworld_test.lua.
 local roworld = {}
 
 local PAL_FIELDS = { "pal_fill", "pal_border", "pal_border_hi", "pal_border_ally", "pal_border_ally_hi" }
 local SCAN_COOLDOWN = 1.0
+local HUD_REFRESH = 0.25
+local STEPS_PER_SECOND = 10
+
+local WEAPON_NAMES = {
+    [1] = { ru = "Атомная бомба", en = "Atomic Bomb" },
+    [2] = { ru = "Водородная бомба", en = "Hydrogen Bomb" },
+    [3] = { ru = "Мультибоеголовка", en = "Multi-Warhead" },
+    [4] = { ru = "Боеголовка", en = "Warhead" },
+    [5] = { ru = "Мега-ядерка", en = "Mega Nuke" },
+    [6] = { ru = "Кассетная", en = "Scattershot" },
+    [7] = { ru = "Осколок", en = "Scatter Fragment" },
+}
 
 local function clampByte(v)
     local n = math.floor((tonumber(v) or 0) + 0.5)
@@ -11511,14 +11550,180 @@ function roworld.borderRGBA(r, g, b)
     return br + bg * 256 + bb * 65536 + 4278190080
 end
 
--- Игрок считается вышедшим, пока он жив, владеет территорией и в реплике помечен left или gone.
--- Если игрок перезашёл (left=false, gone=false) или его полностью захватили (alive=false / land==0),
--- функция возвращает false и подсветка автоматически снимается.
+function roworld.weaponName(kind, lang)
+    local entry = WEAPON_NAMES[kind]
+    if entry ~= nil then
+        return lang == "en" and entry.en or entry.ru
+    end
+    return lang == "en" and "Missile" or "Ракета"
+end
+
+function roworld.formatNumber(n)
+    local v = tonumber(n) or 0
+    local neg = v < 0
+    local a = math.abs(v)
+    local out
+    if a >= 1000000000 then
+        local s = a / 1000000000
+        out = s >= 100 and string.format("%dB", math.floor(s + 0.5))
+            or s >= 10 and string.format("%.1fB", s)
+            or string.format("%.2fB", s)
+    elseif a >= 1000000 then
+        local s = a / 1000000
+        out = s >= 100 and string.format("%dM", math.floor(s + 0.5))
+            or s >= 10 and string.format("%.1fM", s)
+            or string.format("%.2fM", s)
+    elseif a >= 1000 then
+        local s = a / 1000
+        out = s >= 100 and string.format("%dK", math.floor(s + 0.5))
+            or s >= 10 and string.format("%.1fK", s)
+            or string.format("%.2fK", s)
+    else
+        out = tostring(math.floor(a + 0.5))
+    end
+    return neg and ("-" .. out) or out
+end
+
+function roworld.formatTime(sec)
+    local s = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
+    local m = math.floor(s / 60)
+    local r = s % 60
+    return string.format("%d:%02d", m, r)
+end
+
+-- Игрок считается вышедшим, пока у него осталась территория (land > 0) и стоит флаг left или gone.
+-- Важно: когда заканчивается grace-таймер (ownerGone), игра ставит gone=true и alive=false,
+-- но территория ещё остаётся на карте — поэтому для gone==true alive не требуем.
+-- Если игрок перезашёл (left=false, gone=false) или его полностью захватили (land==0), подсветка снимается.
 function roworld.isOwnerLeft(owner)
     if type(owner) ~= "table" then return false end
-    if owner.alive ~= true then return false end
     if (owner.land or 0) <= 0 then return false end
-    return owner.left == true or owner.gone == true
+    if owner.gone == true then return true end
+    return owner.alive == true and owner.left == true
+end
+
+local function tileOwnerAt(shown, tile)
+    if type(tile) ~= "number" or tile < 0 then return 0 end
+    local buf = shown.owner
+    if buf == nil then return 0 end
+    local offset = tile * 2
+    local okLen, len = pcall(buffer.len, buf)
+    if not okLen or offset + 2 > len then return 0 end
+    return buffer.readu16(buf, offset)
+end
+
+-- Возвращает список ракет, летящих в localOwner (по flight.target ИЛИ по владельцу тайла flight.to)
+function roworld.collectIncomingMissiles(shown, localOwner)
+    local result = {}
+    if type(shown) ~= "table" or type(shown.flights) ~= "table" then return result end
+    if type(localOwner) ~= "number" or localOwner <= 0 then return result end
+    local owners = shown.owners or {}
+    local step = tonumber(shown.step) or 0
+    for id, f in pairs(shown.flights) do
+        if type(f) == "table" and f.owner ~= localOwner then
+            local hitsMe = (f.target == localOwner)
+            if not hitsMe and f.to ~= nil then
+                hitsMe = (tileOwnerAt(shown, f.to) == localOwner)
+            end
+            if hitsMe then
+                local eta = math.max(0, ((tonumber(f.launched) or 0) + (tonumber(f.flight) or 0) - step) / STEPS_PER_SECOND)
+                local src = owners[f.owner]
+                local ownerName = (type(src) == "table" and type(src.name) == "string" and src.name ~= "")
+                    and src.name or ("#" .. tostring(f.owner))
+                table.insert(result, {
+                    id = f.id or id,
+                    kind = f.kind or 1,
+                    owner = f.owner or 0,
+                    ownerName = ownerName,
+                    eta = eta,
+                })
+            end
+        end
+    end
+    table.sort(result, function(a, b)
+        if a.eta ~= b.eta then return a.eta < b.eta end
+        return (a.id or 0) < (b.id or 0)
+    end)
+    return result
+end
+
+-- Возвращает топ limit игроков по доходу золота (income, тай-брейк по gold) + строку локального игрока
+function roworld.collectGoldTop(shown, localOwner, limit)
+    limit = limit or 10
+    local list = {}
+    if type(shown) ~= "table" or type(shown.owners) ~= "table" then
+        return {}, nil, nil
+    end
+    for id, o in pairs(shown.owners) do
+        if type(id) == "number" and id > 0 and type(o) == "table" and (o.land or 0) > 0 then
+            local inc = tonumber(o.income) or 0
+            local gold = tonumber(o.gold) or 0
+            if o.alive == true or inc > 0 or gold > 0 then
+                table.insert(list, {
+                    id = id,
+                    name = (type(o.name) == "string" and o.name ~= "") and o.name or ("#" .. tostring(id)),
+                    income = inc,
+                    gold = gold,
+                    isMe = (id == localOwner),
+                    isLeft = roworld.isOwnerLeft(o),
+                    kind = o.kind or 0,
+                })
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.income ~= b.income then return a.income > b.income end
+        if a.gold ~= b.gold then return a.gold > b.gold end
+        return a.id < b.id
+    end)
+    local top = {}
+    local myEntry, myRank = nil, nil
+    for i = 1, #list do
+        local item = list[i]
+        if i <= limit then
+            top[i] = item
+        end
+        if item.isMe then
+            myEntry = item
+            myRank = i
+        end
+    end
+    return top, myEntry, myRank
+end
+
+-- Возвращает список активных союзов (свои сверху, далее по убыванию оставшегося времени)
+function roworld.collectAlliances(shown, localOwner)
+    local result = {}
+    if type(shown) ~= "table" or type(shown.alliances) ~= "table" then return result end
+    local owners = shown.owners or {}
+    local step = tonumber(shown.step) or 0
+    for id, al in pairs(shown.alliances) do
+        if type(al) == "table" and al.a ~= nil and al.b ~= nil then
+            local oa = owners[al.a]
+            local ob = owners[al.b]
+            local nameA = (type(oa) == "table" and type(oa.name) == "string" and oa.name ~= "")
+                and oa.name or ("#" .. tostring(al.a))
+            local nameB = (type(ob) == "table" and type(ob.name) == "string" and ob.name ~= "")
+                and ob.name or ("#" .. tostring(al.b))
+            local remSec = math.max(0, ((tonumber(al.expires) or 0) - step) / STEPS_PER_SECOND)
+            local isMine = (localOwner ~= nil and localOwner > 0) and (al.a == localOwner or al.b == localOwner)
+            table.insert(result, {
+                id = al.id or id,
+                a = al.a,
+                b = al.b,
+                nameA = nameA,
+                nameB = nameB,
+                remSec = remSec,
+                isMine = isMine,
+            })
+        end
+    end
+    table.sort(result, function(x, y)
+        if x.isMine ~= y.isMine then return x.isMine end
+        if x.remSec ~= y.remSec then return x.remSec > y.remSec end
+        return (x.id or 0) < (y.id or 0)
+    end)
+    return result
 end
 
 local function isSurfaceValid(s)
@@ -11532,17 +11737,31 @@ local function isSurfaceValid(s)
     return true
 end
 
-local function findSurface(getgcFn)
-    if type(getgcFn) ~= "function" then return nil end
+local function isRangeLayerValid(r)
+    if type(r) ~= "table" then return false end
+    if rawget(r, "_sites") == nil or rawget(r, "_rings") == nil then return false end
+    if type(r.set_mode) ~= "function" then return false end
+    if rawget(r, "_state") == nil then return false end
+    return true
+end
+
+local function scanGameObjects(getgcFn)
+    if type(getgcFn) ~= "function" then return nil, nil end
     local ok, list = pcall(getgcFn, true)
-    if not ok or type(list) ~= "table" then return nil end
+    if not ok or type(list) ~= "table" then return nil, nil end
+    local surface, rangeLayer = nil, nil
     for i = 1, #list do
         local obj = list[i]
-        if isSurfaceValid(obj) then
-            return obj
+        if surface == nil and isSurfaceValid(obj) then
+            surface = obj
+        elseif rangeLayer == nil and isRangeLayerValid(obj) then
+            rangeLayer = obj
+        end
+        if surface ~= nil and rangeLayer ~= nil then
+            break
         end
     end
-    return nil
+    return surface, rangeLayer
 end
 
 local function readPalEntry(surface, ownerId)
@@ -11594,26 +11813,50 @@ function roworld.new(deps)
     local self = {
         _getgc = deps.getgc,
         _getSurface = deps.getSurface,
+        _getRangeLayer = deps.getRangeLayer,
         _surface = nil,
+        _rangeLayer = nil,
+        _rangeForced = false,
         _shownRef = nil,
         _lastScan = -100,
         _lastToggle = -100,
+        _lastHud = -100,
         _blinkOn = false,
         _lastFill = nil,
-        _saved = {},      -- [ownerId] = { pal_fill = u32, ... }
-        _savedSkins = {}, -- [ownerId] = skinEntry
-        _active = {},     -- [ownerId] = boolean (сейчас покрашен в цвет мигания)
+        _saved = {},
+        _savedSkins = {},
+        _active = {},
+        _seenFlights = {},
         _hasModified = false,
+        _snapshot = {
+            inMatch = false,
+            missiles = {},
+            newMissiles = {},
+            goldTop = {},
+            myGold = nil,
+            myRank = nil,
+            alliances = {},
+        },
     }
 
     local function resetTracking()
         table.clear(self._saved)
         table.clear(self._savedSkins)
         table.clear(self._active)
+        table.clear(self._seenFlights)
         self._blinkOn = false
         self._lastToggle = -100
         self._lastFill = nil
         self._hasModified = false
+    end
+
+    local function restoreRangeLayer()
+        if self._rangeForced and isRangeLayerValid(self._rangeLayer) then
+            if self._rangeLayer.mode == "nuke_aim" then
+                pcall(self._rangeLayer.set_mode, self._rangeLayer, "auto")
+            end
+        end
+        self._rangeForced = false
     end
 
     local function restoreOwner(surface, ownerId)
@@ -11651,131 +11894,643 @@ function roworld.new(deps)
 
     function self:cleanup()
         self:restoreAll()
+        restoreRangeLayer()
         self._surface = nil
+        self._rangeLayer = nil
         self._shownRef = nil
         self._lastScan = -100
+        self._snapshot.inMatch = false
+        self._snapshot.missiles = {}
+        self._snapshot.newMissiles = {}
+        self._snapshot.goldTop = {}
+        self._snapshot.myGold = nil
+        self._snapshot.myRank = nil
+        self._snapshot.alliances = {}
     end
 
     function self:step(now, cfg)
-        if cfg == nil or cfg.enabled ~= true then
+        local snap = self._snapshot
+        snap.newMissiles = {}
+
+        local anyEnabled = cfg ~= nil and (
+            cfg.enabled == true
+            or cfg.batteryRanges == true
+            or cfg.missileAlert == true
+            or cfg.goldTop == true
+            or cfg.alliances == true
+        )
+        if not anyEnabled then
             if self._hasModified or next(self._saved) ~= nil then
                 self:restoreAll()
             end
-            return 0
+            if self._rangeForced then
+                restoreRangeLayer()
+            end
+            snap.inMatch = false
+            snap.missiles = {}
+            snap.goldTop = {}
+            snap.myGold = nil
+            snap.myRank = nil
+            snap.alliances = {}
+            return 0, snap
         end
 
+        -- Поиск / проверка MapSurface и RangeLayer
         local surface = self._surface
-        if not isSurfaceValid(surface) then
+        local rangeLayer = self._rangeLayer
+        local needSurface = not isSurfaceValid(surface)
+        local needRange = cfg.batteryRanges == true and not isRangeLayerValid(rangeLayer)
+
+        if needSurface then
             if self._hasModified or next(self._saved) ~= nil then
                 resetTracking()
             end
             self._surface = nil
             self._shownRef = nil
-            if self._getSurface ~= nil then
-                surface = self._getSurface()
-                if not isSurfaceValid(surface) then surface = nil end
-            elseif now - self._lastScan >= SCAN_COOLDOWN then
-                self._lastScan = now
-                surface = findSurface(self._getgc)
-            end
-            if surface == nil then return 0 end
-            self._surface = surface
-            self._shownRef = surface._shown
+            surface = nil
+        end
+        if needRange then
+            self._rangeLayer = nil
+            self._rangeForced = false
+            rangeLayer = nil
         end
 
-        -- Новый матч: сбрасываем кэш старых ownerId без перерисовки
+        if needSurface or needRange then
+            if self._getSurface ~= nil or self._getRangeLayer ~= nil then
+                if needSurface and self._getSurface ~= nil then
+                    local s = self._getSurface()
+                    if isSurfaceValid(s) then surface = s end
+                end
+                if needRange and self._getRangeLayer ~= nil then
+                    local r = self._getRangeLayer()
+                    if isRangeLayerValid(r) then rangeLayer = r end
+                end
+            elseif now - self._lastScan >= SCAN_COOLDOWN then
+                self._lastScan = now
+                local s, r = scanGameObjects(self._getgc)
+                if needSurface and s ~= nil then surface = s end
+                if needRange and r ~= nil then rangeLayer = r end
+            end
+            if surface ~= nil then
+                self._surface = surface
+                if self._shownRef == nil then self._shownRef = surface._shown end
+            end
+            if rangeLayer ~= nil then
+                self._rangeLayer = rangeLayer
+            end
+        end
+
+        -- 1. Радиусы вражеских ПВО (RangeLayer)
+        if cfg.batteryRanges == true then
+            if isRangeLayerValid(rangeLayer) then
+                if rangeLayer.mode == "auto" then
+                    pcall(rangeLayer.set_mode, rangeLayer, "nuke_aim")
+                    self._rangeForced = true
+                elseif rangeLayer.mode == "nuke_aim" then
+                    self._rangeForced = true
+                end
+            end
+        elseif self._rangeForced then
+            restoreRangeLayer()
+        end
+
+        if surface == nil then
+            snap.inMatch = false
+            snap.missiles = {}
+            snap.goldTop = {}
+            snap.myGold = nil
+            snap.myRank = nil
+            snap.alliances = {}
+            return 0, snap
+        end
+
+        -- Новый матч: сбрасываем кэш старых ownerId и ракет
         if surface._shown ~= self._shownRef then
             resetTracking()
             self._shownRef = surface._shown
+            self._lastHud = -100
         end
 
-        local owners = surface._shown.owners
-        local bbox = surface._bbox
-        local leftIds = {}
+        local shown = surface._shown
+        local state = surface._state
+        local localOwner = (type(state) == "table" and type(state.local_owner) == "number") and state.local_owner or 0
+        snap.inMatch = true
+
+        -- 2. Подсветка вышедших игроков
         local leftCount = 0
-        for id, owner in pairs(owners) do
-            if type(id) == "number" and id > 0 and roworld.isOwnerLeft(owner) and bbox[id] ~= nil then
-                leftIds[id] = true
-                leftCount = leftCount + 1
-            end
-        end
-
-        -- Снимаем подсветку с тех, кто вернулся в игру или потерял территорию
-        local toRestore = {}
-        for id in pairs(self._saved) do
-            if not leftIds[id] then
-                table.insert(toRestore, id)
-            end
-        end
-        for i = 1, #toRestore do
-            restoreOwner(surface, toRestore[i])
-        end
-
-        if leftCount == 0 then
-            self._blinkOn = false
-            self._hasModified = false
-            return 0
-        end
-
-        local intervalMs = tonumber(cfg.blinkInterval) or 500
-        if intervalMs < 150 then intervalMs = 150 end
-        if intervalMs > 3000 then intervalMs = 3000 end
-        local intervalS = intervalMs / 1000
-
-        local phaseChanged = false
-        if now - self._lastToggle >= intervalS then
-            self._blinkOn = not self._blinkOn
-            self._lastToggle = now
-            phaseChanged = true
-        end
-
-        local col = cfg.blinkColor or { 255, 50, 120 }
-        local fillU32 = roworld.packRGBA(col[1], col[2], col[3])
-        local borderU32 = roworld.borderRGBA(col[1], col[2], col[3])
-        local colorChanged = self._lastFill ~= nil and self._lastFill ~= fillU32
-        self._lastFill = fillU32
-
-        local skins = surface._skins
-        for id in pairs(leftIds) do
-            local isNew = false
-            if self._saved[id] == nil then
-                self._saved[id] = readPalEntry(surface, id)
-                if type(skins) == "table" and skins[id] ~= nil then
-                    self._savedSkins[id] = skins[id]
+        if cfg.enabled == true then
+            local owners = shown.owners
+            local bbox = surface._bbox
+            local leftIds = {}
+            for id, owner in pairs(owners) do
+                if type(id) == "number" and id > 0 and roworld.isOwnerLeft(owner) and bbox[id] ~= nil then
+                    leftIds[id] = true
+                    leftCount = leftCount + 1
                 end
-                isNew = true
             end
 
-            if phaseChanged or (self._blinkOn and (isNew or colorChanged)) then
-                if self._blinkOn then
-                    if type(skins) == "table" and skins[id] ~= nil then
-                        if self._savedSkins[id] == nil then
+            local toRestore = {}
+            for id in pairs(self._saved) do
+                if not leftIds[id] then
+                    table.insert(toRestore, id)
+                end
+            end
+            for i = 1, #toRestore do
+                restoreOwner(surface, toRestore[i])
+            end
+
+            if leftCount == 0 then
+                self._blinkOn = false
+                self._hasModified = false
+            else
+                local intervalMs = tonumber(cfg.blinkInterval) or 500
+                if intervalMs < 150 then intervalMs = 150 end
+                if intervalMs > 3000 then intervalMs = 3000 end
+                local intervalS = intervalMs / 1000
+
+                local phaseChanged = false
+                if now - self._lastToggle >= intervalS then
+                    self._blinkOn = not self._blinkOn
+                    self._lastToggle = now
+                    phaseChanged = true
+                end
+
+                local col = cfg.blinkColor or { 255, 50, 120 }
+                local fillU32 = roworld.packRGBA(col[1], col[2], col[3])
+                local borderU32 = roworld.borderRGBA(col[1], col[2], col[3])
+                local colorChanged = self._lastFill ~= nil and self._lastFill ~= fillU32
+                self._lastFill = fillU32
+
+                local skins = surface._skins
+                for id in pairs(leftIds) do
+                    local isNew = false
+                    if self._saved[id] == nil then
+                        self._saved[id] = readPalEntry(surface, id)
+                        if type(skins) == "table" and skins[id] ~= nil then
                             self._savedSkins[id] = skins[id]
                         end
-                        skins[id] = nil
+                        isNew = true
                     end
-                    writePalValues(surface, id, fillU32, borderU32)
-                    self._active[id] = true
-                    self._hasModified = true
-                    pcall(surface.repaint_owner, surface, id)
-                else
-                    restorePalValues(surface, id, self._saved[id])
-                    if type(skins) == "table" and self._savedSkins[id] ~= nil then
-                        skins[id] = self._savedSkins[id]
+
+                    if phaseChanged or (self._blinkOn and (isNew or colorChanged)) then
+                        if self._blinkOn then
+                            if type(skins) == "table" and skins[id] ~= nil then
+                                if self._savedSkins[id] == nil then
+                                    self._savedSkins[id] = skins[id]
+                                end
+                                skins[id] = nil
+                            end
+                            writePalValues(surface, id, fillU32, borderU32)
+                            self._active[id] = true
+                            self._hasModified = true
+                            pcall(surface.repaint_owner, surface, id)
+                        else
+                            restorePalValues(surface, id, self._saved[id])
+                            if type(skins) == "table" and self._savedSkins[id] ~= nil then
+                                skins[id] = self._savedSkins[id]
+                            end
+                            self._active[id] = false
+                            pcall(surface.repaint_owner, surface, id)
+                        end
                     end
-                    self._active[id] = false
-                    pcall(surface.repaint_owner, surface, id)
                 end
+            end
+        elseif self._hasModified or next(self._saved) ~= nil then
+            self:restoreAll()
+        end
+
+        -- 3. Алерт о ракете на меня (проверяем каждый тик при наличии flights)
+        if cfg.missileAlert == true then
+            local missiles = roworld.collectIncomingMissiles(shown, localOwner)
+            snap.missiles = missiles
+            local activeFlightIds = {}
+            for i = 1, #missiles do
+                local m = missiles[i]
+                activeFlightIds[m.id] = true
+                if not self._seenFlights[m.id] then
+                    self._seenFlights[m.id] = true
+                    table.insert(snap.newMissiles, m)
+                end
+            end
+            for fid in pairs(self._seenFlights) do
+                if not activeFlightIds[fid] then
+                    self._seenFlights[fid] = nil
+                end
+            end
+        else
+            snap.missiles = {}
+            if next(self._seenFlights) ~= nil then table.clear(self._seenFlights) end
+        end
+
+        -- 4. Топ-10 по доходу золота и активные союзы (раз в HUD_REFRESH)
+        if now - self._lastHud >= HUD_REFRESH then
+            self._lastHud = now
+            if cfg.goldTop == true then
+                local top, myEntry, myRank = roworld.collectGoldTop(shown, localOwner, 10)
+                snap.goldTop = top
+                snap.myGold = myEntry
+                snap.myRank = myRank
+            else
+                snap.goldTop = {}
+                snap.myGold = nil
+                snap.myRank = nil
+            end
+            if cfg.alliances == true then
+                snap.alliances = roworld.collectAlliances(shown, localOwner)
+            else
+                snap.alliances = {}
             end
         end
 
-        return leftCount
+        return leftCount, snap
     end
 
     return self
 end
 
 return roworld
+end
+
+__modules["roworld_hud"] = function(require)
+-- RoWorld HUD:
+--   1. Баннер-алерт о ракете, летящей в локального игрока (верх-центр, пульсирует).
+--   2. Перетаскиваемая панель «Топ-10 по доходу золота» (доход + текущее золото).
+--   3. Перетаскиваемая панель «Активные союзы» (участники + оставшееся время).
+-- Стиль совпадает с Calcite/Obsidian (hud.lua). В тестах без Instance работает как no-op.
+local roworld = require("./roworld")
+
+local roworld_hud = {}
+
+local game, Instance, UDim, UDim2, Color3, Enum, Vector2, Font
+local dragConnections = {}
+local gui = nil
+
+local alertFrame, alertStroke, alertTitle, alertSub
+local goldFrame, goldTitle, goldRows
+local allyFrame, allyTitle, allyRows
+
+local C = nil
+local function initColors()
+    if C ~= nil then return end
+    C = {
+        accent = Color3.fromRGB(173, 156, 245),
+        bg = Color3.fromRGB(20, 23, 30),
+        headerBg = Color3.fromRGB(28, 32, 42),
+        border = Color3.fromRGB(52, 57, 70),
+        text = Color3.fromRGB(236, 238, 245),
+        muted = Color3.fromRGB(152, 158, 174),
+        gold = Color3.fromRGB(255, 210, 92),
+        green = Color3.fromRGB(110, 231, 140),
+        pink = Color3.fromRGB(255, 92, 140),
+        dangerBg1 = Color3.fromRGB(130, 22, 32),
+        dangerBg2 = Color3.fromRGB(65, 16, 24),
+        dangerBorder1 = Color3.fromRGB(255, 72, 72),
+        dangerBorder2 = Color3.fromRGB(255, 175, 64),
+    }
+end
+
+local function makeDraggable(frame)
+    local ok, UIS = pcall(function() return game:GetService("UserInputService") end)
+    if not ok or UIS == nil then return end
+    local dragging = false
+    local dragStart, startPos
+    frame.Active = true
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    table.insert(dragConnections, UIS.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+end
+
+local function makePanel(name, pos, width, parent)
+    local frame = Instance.new("Frame")
+    frame.Name = name
+    frame.BackgroundColor3 = C.bg
+    frame.BackgroundTransparency = 0.14
+    frame.BorderSizePixel = 0
+    frame.Position = pos
+    frame.Size = UDim2.new(0, width, 0, 28)
+    frame.Visible = false
+    frame.Parent = parent
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.border
+    stroke.Thickness = 1
+    stroke.Parent = frame
+
+    local topBar = Instance.new("Frame")
+    topBar.Name = "Accent"
+    topBar.BackgroundColor3 = C.accent
+    topBar.BorderSizePixel = 0
+    topBar.Size = UDim2.new(1, 0, 0, 2)
+    topBar.Parent = frame
+
+    local header = Instance.new("TextLabel")
+    header.Name = "Header"
+    header.BackgroundTransparency = 1
+    header.Position = UDim2.new(0, 10, 0, 4)
+    header.Size = UDim2.new(1, -20, 0, 20)
+    header.Font = Enum.Font.GothamBold
+    header.TextSize = 12
+    header.TextColor3 = C.text
+    header.TextXAlignment = Enum.TextXAlignment.Left
+    header.Text = ""
+    header.Parent = frame
+
+    makeDraggable(frame)
+    return frame, header
+end
+
+local function makeRowPool(parent, count, yStart, rowH, colSpecs)
+    local pool = {}
+    for i = 1, count do
+        local row = Instance.new("Frame")
+        row.Name = "Row" .. tostring(i)
+        row.BackgroundTransparency = 1
+        row.Position = UDim2.new(0, 8, 0, yStart + (i - 1) * rowH)
+        row.Size = UDim2.new(1, -16, 0, rowH)
+        row.Visible = false
+        row.Parent = parent
+
+        local labels = {}
+        for c = 1, #colSpecs do
+            local spec = colSpecs[c]
+            local lbl = Instance.new("TextLabel")
+            lbl.Name = spec.name
+            lbl.BackgroundTransparency = 1
+            lbl.Position = UDim2.new(spec.xScale, spec.xOff, 0, 0)
+            lbl.Size = UDim2.new(spec.wScale, spec.wOff, 1, 0)
+            lbl.Font = spec.bold and Enum.Font.GothamBold or Enum.Font.Gotham
+            lbl.TextSize = 12
+            lbl.TextColor3 = C.text
+            lbl.TextXAlignment = spec.align
+            lbl.TextTruncate = Enum.TextTruncate.AtEnd
+            lbl.Text = ""
+            lbl.Parent = row
+            labels[spec.name] = lbl
+        end
+        pool[i] = { frame = row, labels = labels }
+    end
+    return pool
+end
+
+local function ensureGui()
+    if gui ~= nil and gui.Parent ~= nil then return true end
+    if Instance == nil or game == nil then return false end
+    initColors()
+
+    pcall(function()
+        local stale = game:GetService("CoreGui"):FindFirstChild("CalciteRoWorldHUD")
+        if stale ~= nil then stale:Destroy() end
+    end)
+
+    gui = Instance.new("ScreenGui")
+    gui.Name = "CalciteRoWorldHUD"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 998
+    local ok = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+    if not ok then
+        local okP = pcall(function()
+            local pl = game:GetService("Players").LocalPlayer
+            gui.Parent = pl and pl:FindFirstChildOfClass("PlayerGui")
+        end)
+        if not okP or gui.Parent == nil then
+            pcall(function() gui:Destroy() end)
+            gui = nil
+            return false
+        end
+    end
+
+    -- 1. Баннер-алерт о ракете (верх-центр)
+    alertFrame = Instance.new("Frame")
+    alertFrame.Name = "MissileAlert"
+    alertFrame.BackgroundColor3 = C.dangerBg1
+    alertFrame.BackgroundTransparency = 0.08
+    alertFrame.BorderSizePixel = 0
+    alertFrame.AnchorPoint = Vector2.new(0.5, 0)
+    alertFrame.Position = UDim2.new(0.5, 0, 0, 52)
+    alertFrame.Size = UDim2.new(0, 420, 0, 52)
+    alertFrame.Visible = false
+    alertFrame.Parent = gui
+
+    local aCorner = Instance.new("UICorner")
+    aCorner.CornerRadius = UDim.new(0, 8)
+    aCorner.Parent = alertFrame
+
+    alertStroke = Instance.new("UIStroke")
+    alertStroke.Color = C.dangerBorder1
+    alertStroke.Thickness = 2
+    alertStroke.Parent = alertFrame
+
+    alertTitle = Instance.new("TextLabel")
+    alertTitle.Name = "Title"
+    alertTitle.BackgroundTransparency = 1
+    alertTitle.Position = UDim2.new(0, 12, 0, 5)
+    alertTitle.Size = UDim2.new(1, -24, 0, 22)
+    alertTitle.Font = Enum.Font.GothamBold
+    alertTitle.TextSize = 15
+    alertTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+    alertTitle.TextXAlignment = Enum.TextXAlignment.Center
+    alertTitle.Text = ""
+    alertTitle.Parent = alertFrame
+
+    alertSub = Instance.new("TextLabel")
+    alertSub.Name = "Sub"
+    alertSub.BackgroundTransparency = 1
+    alertSub.Position = UDim2.new(0, 12, 0, 27)
+    alertSub.Size = UDim2.new(1, -24, 0, 18)
+    alertSub.Font = Enum.Font.GothamMedium
+    alertSub.TextSize = 12
+    alertSub.TextColor3 = Color3.fromRGB(255, 220, 200)
+    alertSub.TextXAlignment = Enum.TextXAlignment.Center
+    alertSub.TextTruncate = Enum.TextTruncate.AtEnd
+    alertSub.Text = ""
+    alertSub.Parent = alertFrame
+
+    -- 2. Панель «Топ-10 по доходу золота» (справа сверху)
+    goldFrame, goldTitle = makePanel("GoldTop", UDim2.new(1, -306, 0, 64), 292, gui)
+    goldRows = makeRowPool(goldFrame, 11, 28, 19, {
+        { name = "rank", xScale = 0, xOff = 0, wScale = 0, wOff = 24, align = Enum.TextXAlignment.Left, bold = true },
+        { name = "name", xScale = 0, xOff = 24, wScale = 1, wOff = -146, align = Enum.TextXAlignment.Left, bold = false },
+        { name = "inc", xScale = 1, xOff = -120, wScale = 0, wOff = 62, align = Enum.TextXAlignment.Right, bold = true },
+        { name = "gold", xScale = 1, xOff = -56, wScale = 0, wOff = 56, align = Enum.TextXAlignment.Right, bold = false },
+    })
+
+    -- 3. Панель «Активные союзы» (справа ниже топа)
+    allyFrame, allyTitle = makePanel("Alliances", UDim2.new(1, -306, 0, 316), 292, gui)
+    allyRows = makeRowPool(allyFrame, 12, 28, 19, {
+        { name = "pair", xScale = 0, xOff = 0, wScale = 1, wOff = -48, align = Enum.TextXAlignment.Left, bold = false },
+        { name = "time", xScale = 1, xOff = -46, wScale = 0, wOff = 46, align = Enum.TextXAlignment.Right, bold = true },
+    })
+
+    return true
+end
+
+function roworld_hud.setup(env)
+    if env == nil then return end
+    game = env.game
+    Instance = env.Instance
+    UDim = env.UDim
+    UDim2 = env.UDim2
+    Color3 = env.Color3
+    Enum = env.Enum
+    Vector2 = env.Vector2
+    Font = env.Font
+end
+
+function roworld_hud.step(now, cfg, snap, lang, hideAll)
+    if not ensureGui() then return end
+
+    local inMatch = snap ~= nil and snap.inMatch == true
+    local showAny = not hideAll and inMatch and cfg ~= nil
+
+    -- 1. Missile Alert Banner
+    local missiles = (showAny and cfg.missileAlert == true and snap.missiles) or {}
+    if #missiles > 0 then
+        local first = missiles[1]
+        local wName = roworld.weaponName(first.kind, lang)
+        local extra = #missiles > 1 and (" (+" .. tostring(#missiles - 1) .. ")") or ""
+        if lang == "en" then
+            alertTitle.Text = string.format("INCOMING MISSILE: %s%s", wName, extra)
+            alertSub.Text = string.format("From %s  •  Impact in %.1fs", first.ownerName, first.eta)
+        else
+            alertTitle.Text = string.format("РАКЕТА НА ТЕБЯ: %s%s", wName, extra)
+            alertSub.Text = string.format("От %s  •  Удар через %.1fс", first.ownerName, first.eta)
+        end
+        local pulse = (math.floor(now * 5) % 2) == 0
+        alertFrame.BackgroundColor3 = pulse and C.dangerBg1 or C.dangerBg2
+        alertStroke.Color = pulse and C.dangerBorder1 or C.dangerBorder2
+        alertFrame.Visible = true
+    else
+        alertFrame.Visible = false
+    end
+
+    -- 2. Топ-10 по доходу золота
+    if showAny and cfg.goldTop == true then
+        local top = snap.goldTop or {}
+        goldTitle.Text = lang == "en" and "Gold Income Top 10" or "Топ-10 по доходу золота"
+        local shownCount = math.min(#top, 10)
+        local showMyExtra = snap.myGold ~= nil and snap.myRank ~= nil and snap.myRank > 10
+        local totalRows = shownCount + (showMyExtra and 1 or 0)
+        local perSec = lang == "en" and "/s" or "/с"
+
+        for i = 1, 11 do
+            local r = goldRows[i]
+            local item = nil
+            local rankNum = i
+            if i <= shownCount then
+                item = top[i]
+            elseif showMyExtra and i == shownCount + 1 then
+                item = snap.myGold
+                rankNum = snap.myRank
+            end
+
+            if item ~= nil then
+                local nameText = item.name .. (item.isLeft and " [OFF]" or "")
+                local nameCol = item.isMe and C.green or (item.isLeft and C.pink or C.text)
+                r.labels.rank.Text = "#" .. tostring(rankNum)
+                r.labels.rank.TextColor3 = item.isMe and C.green or C.muted
+                r.labels.name.Text = nameText
+                r.labels.name.TextColor3 = nameCol
+                r.labels.inc.Text = "+" .. roworld.formatNumber(item.income) .. perSec
+                r.labels.inc.TextColor3 = C.gold
+                r.labels.gold.Text = roworld.formatNumber(item.gold)
+                r.labels.gold.TextColor3 = C.muted
+                r.frame.Visible = true
+            else
+                r.frame.Visible = false
+            end
+        end
+
+        if totalRows == 0 then
+            goldRows[1].labels.rank.Text = ""
+            goldRows[1].labels.name.Text = lang == "en" and "Waiting for income..." or "Ожидание данных..."
+            goldRows[1].labels.name.TextColor3 = C.muted
+            goldRows[1].labels.inc.Text = ""
+            goldRows[1].labels.gold.Text = ""
+            goldRows[1].frame.Visible = true
+            totalRows = 1
+        end
+
+        goldFrame.Size = UDim2.new(0, 292, 0, 34 + totalRows * 19)
+        goldFrame.Visible = true
+    else
+        goldFrame.Visible = false
+    end
+
+    -- 3. Активные союзы
+    if showAny and cfg.alliances == true then
+        local list = snap.alliances or {}
+        allyTitle.Text = (lang == "en" and "Active Alliances (" or "Активные союзы (") .. tostring(#list) .. ")"
+        local shownCount = math.min(#list, 12)
+        for i = 1, 12 do
+            local r = allyRows[i]
+            if i <= shownCount then
+                local al = list[i]
+                local pairCol = al.isMine and C.green or C.text
+                r.labels.pair.Text = al.nameA .. "  ↔  " .. al.nameB
+                r.labels.pair.TextColor3 = pairCol
+                r.labels.time.Text = roworld.formatTime(al.remSec)
+                r.labels.time.TextColor3 = al.isMine and C.green or C.accent
+                r.frame.Visible = true
+            else
+                r.frame.Visible = false
+            end
+        end
+
+        local totalRows = shownCount
+        if totalRows == 0 then
+            allyRows[1].labels.pair.Text = lang == "en" and "No active alliances" or "Нет активных союзов"
+            allyRows[1].labels.pair.TextColor3 = C.muted
+            allyRows[1].labels.time.Text = ""
+            allyRows[1].frame.Visible = true
+            totalRows = 1
+        end
+
+        allyFrame.Size = UDim2.new(0, 292, 0, 34 + totalRows * 19)
+        allyFrame.Visible = true
+    else
+        allyFrame.Visible = false
+    end
+end
+
+function roworld_hud.destroy()
+    for i = 1, #dragConnections do
+        pcall(function() dragConnections[i]:Disconnect() end)
+    end
+    table.clear(dragConnections)
+    if gui ~= nil then
+        pcall(function() gui:Destroy() end)
+        gui = nil
+    end
+    alertFrame, alertStroke, alertTitle, alertSub = nil, nil, nil, nil
+    goldFrame, goldTitle, goldRows = nil, nil, nil
+    allyFrame, allyTitle, allyRows = nil, nil, nil
+end
+
+return roworld_hud
 end
 
 __modules["settings"] = function(require)
@@ -11969,11 +12724,15 @@ function settings.defaults(mode)
             bounty = 6,
             mobs = 7,
         },
-        -- RoWorld: мигающая подсветка территорий вышедших игроков (roworld.lua)
+        -- RoWorld: подсветка вышедших, радиусы вражеских ПВО, алерт ракет, топ-10 золота, союзы (roworld.lua)
         roWorld = {
             enabled = true,
             blinkColor = { 255, 50, 120 },
             blinkInterval = 500,          -- миллисекунды полупериода мигания (150..3000)
+            batteryRanges = true,         -- сразу отображать радиусы вражеских ПВО
+            missileAlert = true,          -- алерт о ракете, летящей в тебя
+            goldTop = true,               -- панель «Топ-10 по доходу золота»
+            alliances = true,             -- панель «Активные союзы»
         },
         -- Player WalkSpeed / JumpPower
         walkSpeed = {
@@ -12352,6 +13111,10 @@ function settings.inEffectInto(out, s, mode)
     end
     if not modes.has(mode, "RoWorld") then
         e.roWorld.enabled = false
+        e.roWorld.batteryRanges = false
+        e.roWorld.missileAlert = false
+        e.roWorld.goldTop = false
+        e.roWorld.alliances = false
     end
     if not modes.has(mode, "CharMove") then
         e.walkSpeed.enabled = false
